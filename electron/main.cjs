@@ -10,6 +10,7 @@ const {
   Menu,
   nativeImage,
   shell,
+  net,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -731,6 +732,160 @@ ipcMain.on('map-overlay:set-ignore-temp', (_, ignore) => {
   } else {
     mapOverlayWindow.setIgnoreMouseEvents(false);
   }
+});
+
+const GITHUB_REPO = 'kmjk0303/azur-promilia-helper';
+
+function normalizeVerTuple(verStr) {
+  const clean = String(verStr || '').trim().replace(/^v/i, '').split(/[-+]/)[0];
+  const parts = clean.split('.').map((n) => {
+    const v = parseInt(n, 10);
+    return Number.isFinite(v) ? v : 0;
+  });
+  return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
+}
+
+function isVersionNewer(latest, current) {
+  const a = normalizeVerTuple(latest);
+  const b = normalizeVerTuple(current);
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+}
+
+function safeGithubUrl(url) {
+  try {
+    const u = new URL(String(url || ''));
+    if (u.protocol !== 'https:') return '';
+    if (u.hostname === 'github.com' || u.hostname.endsWith('.githubusercontent.com')) {
+      return u.toString();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+async function fetchGithubJson(url, userAgent) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await net.fetch(url, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': userAgent,
+      },
+      signal: controller.signal,
+    });
+    if (res.status === 404) return { ok: false, status: 404, data: null };
+    if (!res.ok) return { ok: false, status: res.status, error: `GitHub API HTTP ${res.status}` };
+    const data = await res.json();
+    return { ok: true, status: res.status, data };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      error: err?.name === 'AbortError' ? '連線 GitHub 逾時（8 秒）' : err?.message || String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+ipcMain.handle('app:get-version', () => app.getVersion());
+
+ipcMain.handle('app:check-github-update', async (_, opts) => {
+  const repo = typeof opts?.repo === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repo.trim())
+    ? opts.repo.trim()
+    : GITHUB_REPO;
+  const currentVersion = app.getVersion() || '1.0.0';
+  const ua = `azur-promilia-overlay-helper/${currentVersion}`;
+  const checkedAt = Date.now();
+
+  let rel = null;
+  const latestRes = await fetchGithubJson(`https://api.github.com/repos/${repo}/releases/latest`, ua);
+  if (latestRes.ok && latestRes.data) {
+    rel = latestRes.data;
+  } else if (latestRes.status === 404) {
+    // 若尚未標記正式 latest Release（或只有 pre-release / tag），依序回退查詢
+    const listRes = await fetchGithubJson(`https://api.github.com/repos/${repo}/releases?per_page=1`, ua);
+    if (listRes.ok && Array.isArray(listRes.data) && listRes.data.length > 0) {
+      rel = listRes.data[0];
+    } else {
+      const tagRes = await fetchGithubJson(`https://api.github.com/repos/${repo}/tags?per_page=1`, ua);
+      if (tagRes.ok && Array.isArray(tagRes.data) && tagRes.data.length > 0) {
+        const tagName = String(tagRes.data[0].name || '');
+        const latestVersion = tagName.replace(/^v/i, '') || currentVersion;
+        return {
+          ok: true,
+          repo,
+          currentVersion,
+          latestVersion,
+          hasUpdate: isVersionNewer(latestVersion, currentVersion),
+          releaseName: tagName,
+          releaseNotes: '',
+          publishedAt: '',
+          releaseUrl: `https://github.com/${repo}/releases`,
+          downloadUrl: '',
+          assetName: '',
+          assetSizeBytes: 0,
+          checkedAt,
+        };
+      }
+      return {
+        ok: true,
+        repo,
+        currentVersion,
+        latestVersion: currentVersion,
+        hasUpdate: false,
+        releaseName: '',
+        releaseNotes: '',
+        publishedAt: '',
+        releaseUrl: `https://github.com/${repo}/releases`,
+        downloadUrl: '',
+        assetName: '',
+        assetSizeBytes: 0,
+        checkedAt,
+        note: '倉庫目前尚未發布 Release 版本',
+      };
+    }
+  } else {
+    return {
+      ok: false,
+      repo,
+      currentVersion,
+      latestVersion: currentVersion,
+      hasUpdate: false,
+      checkedAt,
+      error: latestRes.error || '無法連線至 GitHub 檢查更新',
+    };
+  }
+
+  const tagName = String(rel.tag_name || rel.name || '');
+  const latestVersion = tagName.replace(/^v/i, '') || currentVersion;
+  const assets = Array.isArray(rel.assets) ? rel.assets : [];
+  const preferredAsset =
+    assets.find((a) => /\.zip$/i.test(String(a?.name || ''))) ||
+    assets.find((a) => /\.exe$/i.test(String(a?.name || ''))) ||
+    assets[0] ||
+    null;
+
+  return {
+    ok: true,
+    repo,
+    currentVersion,
+    latestVersion,
+    hasUpdate: isVersionNewer(latestVersion, currentVersion),
+    releaseName: String(rel.name || tagName || `v${latestVersion}`),
+    releaseNotes: String(rel.body || '').slice(0, 2000),
+    publishedAt: String(rel.published_at || ''),
+    releaseUrl: safeGithubUrl(rel.html_url) || `https://github.com/${repo}/releases`,
+    downloadUrl: safeGithubUrl(preferredAsset?.browser_download_url),
+    assetName: String(preferredAsset?.name || ''),
+    assetSizeBytes: Number(preferredAsset?.size) || 0,
+    checkedAt,
+  };
 });
 
 ipcMain.handle('shell:open-external', async (_, url) => {

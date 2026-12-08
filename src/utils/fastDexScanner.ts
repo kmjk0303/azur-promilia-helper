@@ -1814,11 +1814,9 @@ export class WarmDexOcrEngine {
     const hasShinyTraitWord = traits.some((t) =>
       /(?:閃光|闪光|星彩|異色|异色|閃耀|闪耀|虹彩|異變|异变)/.test(t)
     );
-    const isShinyOrVariant = Boolean(hasSlotSparkle || hasGoldTrait || hasShinyTraitWord);
+    const isShinyOrVariant = Boolean(hasSlotSparkle || hasShinyTraitWord);
     const shinyReason = hasSlotSparkle
       ? '閃光／星彩外觀 (✦)'
-      : hasGoldTrait
-      ? '金色／閃光先天詞條'
       : hasShinyTraitWord
       ? '閃光／異色／星彩詞條'
       : undefined;

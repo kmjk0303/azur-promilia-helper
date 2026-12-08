@@ -234,6 +234,24 @@ export interface CaptureResult {
   error?: string;
 }
 
+export interface GithubUpdateResult {
+  ok: boolean;
+  repo: string;
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  releaseUrl?: string;
+  downloadUrl?: string;
+  assetName?: string;
+  assetSizeBytes?: number;
+  checkedAt: number;
+  note?: string;
+  error?: string;
+}
+
 declare global {
   interface Window {
     overlayAPI?: {
@@ -350,6 +368,8 @@ declare global {
       setMapOverlayClickThrough?: (val: boolean) => Promise<boolean>;
       setMapOverlayIgnoreTemp?: (ignore: boolean) => void;
       openExternal?: (url: string) => Promise<{ ok: boolean; error?: string }>;
+      getAppVersion?: () => Promise<string>;
+      checkGithubUpdate?: (opts?: { repo?: string }) => Promise<GithubUpdateResult>;
       exportJson: (payload: { defaultName: string; content: string }) => Promise<{ ok: boolean; filePath?: string; canceled?: boolean; error?: string }>;
       importJson: () => Promise<{ ok: boolean; content?: string; filePath?: string; canceled?: boolean; error?: string }>;
     };

@@ -60,6 +60,8 @@ contextBridge.exposeInMainWorld('overlayAPI', {
   setMapOverlayClickThrough: (val) => ipcRenderer.invoke('map-overlay:set-click-through', val),
   setMapOverlayIgnoreTemp: (ignore) => ipcRenderer.send('map-overlay:set-ignore-temp', ignore),
   openExternal: (url) => ipcRenderer.invoke('shell:open-external', url),
+  getAppVersion: () => ipcRenderer.invoke('app:get-version'),
+  checkGithubUpdate: (opts) => ipcRenderer.invoke('app:check-github-update', opts),
   exportJson: (payload) => ipcRenderer.invoke('storage:export-json', payload),
   importJson: () => ipcRenderer.invoke('storage:import-json'),
 });

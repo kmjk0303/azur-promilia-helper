@@ -1619,7 +1619,7 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
             ry1: cardY,
             rx2: dragEndX,
             ry2: cardY,
-            steps: 28,
+            steps: 22,
           });
           if (dragRes.ok && typeof dragRes.x === 'number' && typeof dragRes.y === 'number') {
             lastScriptCursorRef.current = { x: dragRes.x, y: dragRes.y };
@@ -2789,7 +2789,7 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
                 <label
                   className="row"
                   style={{ gap: 5, cursor: 'pointer' }}
-                  title={`含全部 ${RARE_KIBO_SPECIES.length} 種官方稀有種（孵蛋稀有種、特殊種、完全體霸主）與金詞條`}
+                  title={`含全部 ${RARE_KIBO_SPECIES.length} 種官方稀有種（孵蛋稀有種、特殊種、完全體霸主）`}
                 >
                   <input
                     type="checkbox"
@@ -2797,12 +2797,12 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
                     onChange={(e) => patchCabinRules({ autoLockRare: e.target.checked })}
                     disabled={isScriptRunning}
                   />
-                  稀有種自動鎖 ({RARE_KIBO_SPECIES.length}種+金詞)
+                  稀有種自動鎖 ({RARE_KIBO_SPECIES.length}種)
                 </label>
                 <label
                   className="row"
                   style={{ gap: 5, cursor: 'pointer', color: '#fef08a' }}
-                  title="即使奇波在不練名單中，偵測到 ✦ 閃光星芒、金色閃光詞條或星彩／異色仍強制保留上鎖"
+                  title="即使奇波在不練名單中，偵測到 ✦ 閃光星芒或星彩／異色標記仍強制保留上鎖"
                 >
                   <input
                     type="checkbox"

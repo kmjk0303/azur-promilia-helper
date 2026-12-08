@@ -392,18 +392,22 @@ public static class Win32Input {
         prevX = cx; prevY = cy;
         System.Threading.Thread.Sleep(16);
       }
-      System.Threading.Thread.Sleep(105);
+      // Hold stationary at endpoint before release so Unity ScrollRect drag velocity decays to zero (prevents snap-back)
+      System.Threading.Thread.Sleep(75);
+      SendMouseAbs(x2, y2, MOUSEEVENTF_MOVE);
+      System.Threading.Thread.Sleep(85);
     } finally {
       // Always release the button, otherwise it stays pressed system-wide
       SendMouseAbs(x2, y2, MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTUP);
     }
-    System.Threading.Thread.Sleep(45);
+    System.Threading.Thread.Sleep(140);
   }
 
   public static void DragMsg(IntPtr topHwnd, IntPtr hWnd, int cx1, int cy1, int cx2, int cy2, int sx1, int sy1, int sx2, int sy2, int steps, bool useSend, bool moveCursor) {
     if (steps < 10) steps = 10;
     POINT saved;
     GetCursorPos(out saved);
+    bool buttonDown = false;
     try {
       if (moveCursor) {
         SetCursorPos(sx1, sy1);
@@ -416,6 +420,7 @@ public static class Win32Input {
       DispatchMsg(hWnd, WM_MOUSEMOVE, IntPtr.Zero, MakeLParam(cx1, cy1), useSend);
       System.Threading.Thread.Sleep(50);
       DispatchMsg(hWnd, WM_LBUTTONDOWN, (IntPtr)1, MakeLParam(cx1, cy1), useSend);
+      buttonDown = true;
       System.Threading.Thread.Sleep(85);
       for (int i = 1; i <= steps; i++) {
         double t = (double)i / steps;
@@ -428,12 +433,32 @@ public static class Win32Input {
           SetCursorPos(sx, sy);
         }
         DispatchMsg(hWnd, WM_MOUSEMOVE, (IntPtr)1, MakeLParam(cx, cy), useSend);
-        System.Threading.Thread.Sleep(18);
+        System.Threading.Thread.Sleep(20);
       }
-      System.Threading.Thread.Sleep(110);
-      DispatchMsg(hWnd, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(cx2, cy2), useSend);
-      System.Threading.Thread.Sleep(95);
+      // Stationary zero-velocity hold at endpoint so Unity ScrollRect stops moving before mouse-up
+      if (moveCursor) {
+        SetCursorPos(sx2, sy2);
+      }
+      System.Threading.Thread.Sleep(80);
+      DispatchMsg(hWnd, WM_MOUSEMOVE, (IntPtr)1, MakeLParam(cx2, cy2), useSend);
+      System.Threading.Thread.Sleep(90);
+      // Release left button synchronously (via SendMessageTimeout when useSend or paired post+move) and
+      // keep the physical cursor parked at (sx2, sy2) long enough for background Unity (15-30fps) to finish OnEndDrag
+      // BEFORE restoring the cursor to saved.X/Y (otherwise Unity reads saved.X while still dragging and snaps back!)
+      DispatchMsg(hWnd, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(cx2, cy2), true);
+      buttonDown = false;
+      System.Threading.Thread.Sleep(45);
+      DispatchMsg(hWnd, WM_MOUSEMOVE, IntPtr.Zero, MakeLParam(cx2, cy2), useSend);
+      if (moveCursor) {
+        System.Threading.Thread.Sleep(260);
+      } else {
+        System.Threading.Thread.Sleep(110);
+      }
     } finally {
+      if (buttonDown) {
+        DispatchMsg(hWnd, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(cx2, cy2), false);
+        System.Threading.Thread.Sleep(120);
+      }
       if (moveCursor) {
         SetCursorPos(saved.X, saved.Y);
       }

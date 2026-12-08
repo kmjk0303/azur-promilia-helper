@@ -2,6 +2,8 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   Camera,
   Database,
+  Download,
+  ExternalLink,
   EyeOff,
   LayoutDashboard,
   Lock,
@@ -22,11 +24,19 @@ import {
   AppData,
   DamageBuild,
   GachaRecord,
+  GithubUpdateResult,
   KiboEntry,
   MaterialInventory,
   OverlayWindowState,
   TabKey,
 } from './types';
+import {
+  checkGithubUpdateNow,
+  formatAssetSize,
+  loadUpdatePreferences,
+  openExternalSafe,
+  saveUpdatePreferences,
+} from './utils/githubUpdater';
 import { createEmptyData } from './data/seedData';
 import { compareCatalogDexNo, resolveCatalogEntry } from './data/kiboCatalog';
 import { loadAppData, mergeWithDefaults, saveAppData } from './utils/storage';
@@ -262,6 +272,59 @@ export default function App() {
   }, [handleSyncStamina, showToast]);
 
   const [watcherPanelOpen, setWatcherPanelOpen] = useState(false);
+  const [updatePrefs, setUpdatePrefs] = useState(() => loadUpdatePreferences());
+  const [updateInfo, setUpdateInfo] = useState<GithubUpdateResult | null>(null);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+
+  const handleCheckUpdate = useCallback(
+    async (silent = false) => {
+      setIsCheckingUpdate(true);
+      try {
+        const res = await checkGithubUpdateNow();
+        setUpdateInfo(res);
+        if (res.ok && res.hasUpdate) {
+          const prefs = loadUpdatePreferences();
+          if (!silent || prefs.dismissedVersion !== res.latestVersion) {
+            setUpdateModalOpen(true);
+          }
+        } else if (!silent) {
+          if (res.ok) {
+            showToast(res.note ? `${res.note}（目前 v${res.currentVersion}）` : `✅ 目前已是最新版本 (v${res.currentVersion})`);
+          } else {
+            showToast(`⚠️ 檢查更新失敗：${res.error || '網路連線異常'}`);
+          }
+        }
+      } finally {
+        setIsCheckingUpdate(false);
+      }
+    },
+    [showToast]
+  );
+
+  // 啟動 3 秒後靜默檢查 GitHub 更新；若有新版本則自動彈窗詢問是否更新
+  useEffect(() => {
+    if (!updatePrefs.autoCheckOnLaunch) return;
+    const t = window.setTimeout(() => {
+      handleCheckUpdate(true);
+    }, 3000);
+    return () => window.clearTimeout(t);
+    // 僅於啟動時自動檢查一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleToggleAutoCheckUpdate = useCallback((enabled: boolean) => {
+    const next = saveUpdatePreferences({ autoCheckOnLaunch: enabled });
+    setUpdatePrefs(next);
+  }, []);
+
+  const handleDismissUpdateVersion = useCallback((ver: string) => {
+    const next = saveUpdatePreferences({ dismissedVersion: ver });
+    setUpdatePrefs(next);
+    setUpdateModalOpen(false);
+    showToast(`已略過 v${ver} 更新提示（日後有更新版本仍會通知）`);
+  }, [showToast]);
+
   const watcher = useAutoGameWatcher({
     paused: liveScanStatus.running,
     onUpsertScannedKibo: handleUpsertScannedKibo,
@@ -661,6 +724,16 @@ export default function App() {
             if (overlayState.isClickThrough) window.overlayAPI?.setIgnoreMouseTemp(true);
           }}
         >
+          {updateInfo?.hasUpdate && (
+            <button
+              className="icon-btn warn"
+              onClick={() => setUpdateModalOpen(true)}
+              title={`發現新版本 v${updateInfo.latestVersion}，點擊查看並更新`}
+            >
+              <Download size={13} /> v{updateInfo.latestVersion}
+            </button>
+          )}
+
           <button
             className={`icon-btn ${watcher.state.running ? 'active' : ''}`}
             style={
@@ -986,6 +1059,12 @@ export default function App() {
                 data={data}
                 onReplaceData={(next) => setData(next)}
                 onToast={showToast}
+                updateInfo={updateInfo}
+                isCheckingUpdate={isCheckingUpdate}
+                autoCheckUpdate={updatePrefs.autoCheckOnLaunch}
+                onToggleAutoCheckUpdate={handleToggleAutoCheckUpdate}
+                onCheckUpdateNow={() => handleCheckUpdate(false)}
+                onOpenUpdatePrompt={() => setUpdateModalOpen(true)}
               />
             )}
           </Suspense>
@@ -993,6 +1072,110 @@ export default function App() {
       </div>
 
       {toast && <div className="toast">{toast}</div>}
+      {updateModalOpen && updateInfo?.hasUpdate && (
+        <div
+          className="modal-backdrop no-drag"
+          onClick={() => setUpdateModalOpen(false)}
+        >
+          <div
+            className="modal-box col"
+            style={{ maxWidth: 480, gap: 12 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="row-between">
+              <div className="row" style={{ gap: 8, fontWeight: 800, fontSize: 15, color: '#fef08a' }}>
+                <Download size={17} color="#fde047" />
+                發現 GitHub 新版本！是否立即更新？
+              </div>
+              <button className="icon-btn" onClick={() => setUpdateModalOpen(false)} title="關閉">
+                <X size={13} />
+              </button>
+            </div>
+
+            <div className="sub-card col" style={{ gap: 6, fontSize: 12.5 }}>
+              <div className="row-between wrap" style={{ gap: 6 }}>
+                <span>
+                  版本升級：
+                  <span className="muted">v{updateInfo.currentVersion}</span>
+                  {' → '}
+                  <strong style={{ color: '#6ee7b7' }}>v{updateInfo.latestVersion}</strong>
+                </span>
+                {updateInfo.assetSizeBytes ? (
+                  <span className="tag tag-gold" style={{ fontSize: 11 }}>
+                    {updateInfo.assetName || '工具箱壓縮檔'} ({formatAssetSize(updateInfo.assetSizeBytes)})
+                  </span>
+                ) : null}
+              </div>
+              {updateInfo.releaseName && (
+                <div style={{ fontWeight: 700, color: '#e0f2fe' }}>{updateInfo.releaseName}</div>
+              )}
+              {updateInfo.publishedAt && (
+                <div className="muted" style={{ fontSize: 11 }}>
+                  發布時間：{new Date(updateInfo.publishedAt).toLocaleString('zh-TW')}
+                </div>
+              )}
+            </div>
+
+            {updateInfo.releaseNotes && (
+              <div
+                className="sub-card"
+                style={{
+                  maxHeight: 180,
+                  overflowY: 'auto',
+                  whiteSpace: 'pre-wrap',
+                  fontSize: 12,
+                  color: '#cbd5e1',
+                  lineHeight: 1.55,
+                }}
+              >
+                {updateInfo.releaseNotes}
+              </div>
+            )}
+
+            <div className="muted" style={{ fontSize: 11.5 }}>
+              💡 下載新版壓縮檔解壓覆蓋即可；若為可攜版，請保留原本的 <code>data/</code> 資料夾或先匯出 JSON 備份，資料即不會遺失。
+            </div>
+
+            <div className="row-between wrap" style={{ gap: 8, marginTop: 2 }}>
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={() => handleDismissUpdateVersion(updateInfo.latestVersion)}
+              >
+                略過此版本
+              </button>
+              <div className="row wrap" style={{ gap: 6 }}>
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setUpdateModalOpen(false)}
+                >
+                  稍後再說
+                </button>
+                {updateInfo.releaseUrl && (
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => openExternalSafe(updateInfo.releaseUrl!)}
+                  >
+                    <ExternalLink size={12} /> 更新頁
+                  </button>
+                )}
+                <button
+                  className="btn btn-primary"
+                  onClick={() => {
+                    const target = updateInfo.downloadUrl || updateInfo.releaseUrl || '';
+                    if (target) {
+                      openExternalSafe(target);
+                      showToast('已在瀏覽器開啟新版下載連結！');
+                    }
+                    setUpdateModalOpen(false);
+                  }}
+                >
+                  <Download size={13} /> 立即下載更新
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       <AutoWatcherPanel
         open={watcherPanelOpen}
         onClose={() => setWatcherPanelOpen(false)}

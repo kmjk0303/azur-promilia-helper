@@ -1,16 +1,53 @@
-import React, { useRef, useState } from 'react';
-import { Download, FileJson, Keyboard, Monitor, RotateCcw, Upload } from 'lucide-react';
-import { AppData } from '../types';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Download,
+  ExternalLink,
+  FileJson,
+  Keyboard,
+  Monitor,
+  RefreshCw,
+  RotateCcw,
+  Upload,
+} from 'lucide-react';
+import { AppData, GithubUpdateResult } from '../types';
 import { createEmptyData } from '../data/seedData';
 import { exportDataToJson, mergeImportedJson } from '../utils/storage';
+import {
+  DEFAULT_GITHUB_REPO,
+  FALLBACK_APP_VERSION,
+  formatAssetSize,
+  openExternalSafe,
+} from '../utils/githubUpdater';
 
 interface SettingsTabProps {
   data: AppData;
   onReplaceData: (next: AppData) => void;
   onToast: (msg: string) => void;
+  updateInfo?: GithubUpdateResult | null;
+  isCheckingUpdate?: boolean;
+  autoCheckUpdate?: boolean;
+  onToggleAutoCheckUpdate?: (enabled: boolean) => void;
+  onCheckUpdateNow?: () => void;
+  onOpenUpdatePrompt?: () => void;
 }
 
-export const SettingsTab: React.FC<SettingsTabProps> = ({ data, onReplaceData, onToast }) => {
+export const SettingsTab: React.FC<SettingsTabProps> = ({
+  data,
+  onReplaceData,
+  onToast,
+  updateInfo,
+  isCheckingUpdate = false,
+  autoCheckUpdate = true,
+  onToggleAutoCheckUpdate,
+  onCheckUpdateNow,
+  onOpenUpdatePrompt,
+}) => {
+  const [appVersion, setAppVersion] = useState<string>(FALLBACK_APP_VERSION);
+  useEffect(() => {
+    window.overlayAPI?.getAppVersion?.().then((v) => {
+      if (v) setAppVersion(v);
+    }).catch(() => {});
+  }, []);
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
   const [pasteText, setPasteText] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
@@ -74,6 +111,71 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({ data, onReplaceData, o
 
   return (
     <div className="col">
+      {/* GitHub 資源自動檢查更新 */}
+      <div className="card col" style={{ gap: 9 }}>
+        <div className="row-between wrap" style={{ gap: 8 }}>
+          <div className="card-title" style={{ marginBottom: 0 }}>
+            <RefreshCw size={15} color="#38bdf8" />
+            GitHub 資源自動更新檢查
+            <span className="tag" style={{ fontSize: 10.5, fontWeight: 600 }}>
+              目前 v{updateInfo?.currentVersion || appVersion}
+            </span>
+            {updateInfo?.hasUpdate && (
+              <span className="tag tag-gold" style={{ fontSize: 10.5 }}>
+                🚀 有新版 v{updateInfo.latestVersion}
+              </span>
+            )}
+          </div>
+          <div className="row wrap" style={{ gap: 6 }}>
+            <button
+              className="btn btn-secondary btn-sm"
+              onClick={() => openExternalSafe(`https://github.com/${DEFAULT_GITHUB_REPO}/releases`)}
+            >
+              <ExternalLink size={12} /> GitHub Releases
+            </button>
+            <button
+              className="btn btn-primary btn-sm"
+              disabled={isCheckingUpdate}
+              onClick={() => onCheckUpdateNow?.()}
+            >
+              <RefreshCw size={12} /> {isCheckingUpdate ? '檢查中...' : '立即檢查更新'}
+            </button>
+            {updateInfo?.hasUpdate && (
+              <button
+                className="btn btn-success btn-sm"
+                onClick={() => onOpenUpdatePrompt?.()}
+              >
+                <Download size={12} /> 更新 v{updateInfo.latestVersion}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="row-between wrap" style={{ gap: 8, fontSize: 12 }}>
+          <label className="row" style={{ gap: 6, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={autoCheckUpdate}
+              onChange={(e) => onToggleAutoCheckUpdate?.(e.target.checked)}
+            />
+            啟動時自動檢查 GitHub 最新版本（發現新版時自動彈窗詢問是否更新）
+          </label>
+          <span className="muted" style={{ fontSize: 11 }}>
+            {updateInfo
+              ? updateInfo.ok
+                ? updateInfo.hasUpdate
+                  ? `最新 v${updateInfo.latestVersion}${
+                      updateInfo.assetSizeBytes ? ` (${formatAssetSize(updateInfo.assetSizeBytes)})` : ''
+                    }・檢查於 ${new Date(updateInfo.checkedAt).toLocaleTimeString('zh-TW')}`
+                  : `${updateInfo.note || '已是最新版本'}・檢查於 ${new Date(
+                      updateInfo.checkedAt
+                    ).toLocaleTimeString('zh-TW')}`
+                : `檢查失敗：${updateInfo.error || '無法連線'}`
+              : `來源：${DEFAULT_GITHUB_REPO}`}
+          </span>
+        </div>
+      </div>
+
       {/* 遊戲覆蓋使用教學與快捷鍵 */}
       <div className="grid-2">
         <div className="card col">
