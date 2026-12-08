@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build & packaging outputs (upload zip to GitHub Releases instead)
+dist/
+release/
+out/
+export/
+*.zip
+*.exe
+*.asar
+
+# Local Windows shortcuts & OS metadata
+*.lnk
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Logs & temporary files
+*.log
+npm-debug.log*
+scratch/
+tmp/
+.env
+.env.local
+
+# IDE
+.vscode/
+.idea/

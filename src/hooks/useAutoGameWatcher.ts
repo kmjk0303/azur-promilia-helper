@@ -17,8 +17,28 @@ import {
   grabGameFrameSmart,
   runHomesteadAutoHarvest,
 } from '../utils/homesteadAuto';
-import { getCatalogKiboName } from '../data/kiboCatalog';
+import { getCatalogKiboName, getRareKiboInfo, resolveCatalogEntry } from '../data/kiboCatalog';
+import { normalizeDexNo } from '../utils/fastDexScanner';
 import { scanStaminaFromFrame, STAMINA_TOP_RIGHT_ROI } from '../utils/staminaScanner';
+
+const SHARED_CABIN_RULES_KEY = 'azur_promilia_cabin_lock_rules_v1';
+
+interface SharedCabinLockSubset {
+  keepShinyVariant?: boolean;
+  ignoreLockList?: string[];
+  customRareList?: string[];
+  customRareInput?: string;
+}
+
+function readSharedCabinRules(): SharedCabinLockSubset {
+  try {
+    const raw = localStorage.getItem(SHARED_CABIN_RULES_KEY);
+    if (raw) return JSON.parse(raw) || {};
+  } catch {
+    // ignore
+  }
+  return {};
+}
 
 export interface AutoWatcherConfig {
   autoStartOnLaunch: boolean;
@@ -170,6 +190,7 @@ export function useAutoGameWatcher({
   const lastHabitatKeyRef = useRef<string>('');
   const lastGridSigRef = useRef<Uint8Array | null>(null);
   const lastCabinKeyRef = useRef<string>('');
+  const lastLockAttemptRef = useRef<{ key: string; ts: number }>({ key: '', ts: 0 });
   const lastStaminaSigRef = useRef<Uint8Array | null>(null);
   const lastStaminaKeyRef = useRef<string>('');
   const lastStaminaScanAtRef = useRef<number>(0);
@@ -590,21 +611,56 @@ export function useAutoGameWatcher({
               ) {
                 const potSig = Object.values(res.potentials).join(',');
                 const boxNo = res.boxNumber ?? 1;
-                const cabinKey = `${boxNo}|${res.speciesName}|${res.level}|${potSig}|${res.isLocked}|${res.isRareSpecies ? 1 : 0}`;
+                const sharedRules = readSharedCabinRules();
+                const keepShiny = sharedRules.keepShinyVariant !== false;
+                const cleanSpName = (res.speciesName || '').replace(/\s+/g, '');
+                const normSpNo = res.dexNo ? normalizeDexNo(res.dexNo) : '';
+                const inIgnoreList = (sharedRules.ignoreLockList || []).some((rawTok) => {
+                  const tok = rawTok.trim().replace(/\s+/g, '');
+                  if (!tok) return false;
+                  const cat = resolveCatalogEntry(tok, tok);
+                  if (cat?.dexNo && normSpNo && cat.dexNo === normSpNo) return true;
+                  return Boolean(
+                    cleanSpName &&
+                      (cleanSpName === (cat?.name || tok) ||
+                        cleanSpName === tok ||
+                        (tok.length >= 2 && cleanSpName.includes(tok)))
+                  );
+                });
+                const customRareNames = [
+                  ...(sharedRules.customRareList || []),
+                  ...(sharedRules.customRareInput || '').split(/[,，、;\n]+/),
+                ]
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                const customRareHit = getRareKiboInfo(res.dexNo, res.speciesName, customRareNames);
+                const isSpeciesRare = Boolean(customRareHit || (res.isRareSpecies && !res.isShinyOrVariant));
+                const isShinyHit = Boolean(res.isShinyOrVariant);
+                const cabinKey = `${boxNo}|${res.speciesName}|${res.level}|${potSig}|${res.isLocked}|${isSpeciesRare || isShinyHit ? 1 : 0}`;
                 if (cabinKey !== lastCabinKeyRef.current) {
                   let finalRes = res;
                   const hits = getHighPotentialBadges(res.potentials, cfg.alertMinGrade);
                   const badgeStr = [
-                    ...hits.map((h) => `${h.label} ${h.grade}`),
-                    res.isRareSpecies ? `✨${res.rareReason || '稀有種'}` : '',
+                    isShinyHit ? `🌟${res.shinyReason || '閃光/星彩'}` : '',
+                    !inIgnoreList ? hits.map((h) => `${h.label} ${h.grade}`).join(' / ') : '',
+                    !inIgnoreList && isSpeciesRare
+                      ? `✨${customRareHit?.reason || res.rareReason || '稀有種'}`
+                      : '',
                   ]
                     .filter(Boolean)
                     .join(' / ');
+                  // 遵守與小屋連掃一致的優先權：閃光星彩永遠鎖；不練名單普通個體不鎖；其餘依門檻／稀有種鎖
                   const shouldAutoLock =
                     !res.isLocked &&
-                    ((hits.length > 0 && cfg.autoLockGem) || (res.isRareSpecies && cfg.autoLockRare));
+                    ((isShinyHit && keepShiny) ||
+                      (!inIgnoreList &&
+                        ((hits.length > 0 && cfg.autoLockGem) || (isSpeciesRare && cfg.autoLockRare))));
 
                   if (shouldAutoLock && window.overlayAPI?.inputClickPct) {
+                    const lockAttemptKey = `${boxNo}|${res.speciesName}|${res.level}|${potSig}`;
+                    const recentlyTriedLock =
+                      lastLockAttemptRef.current.key === lockAttemptKey &&
+                      Date.now() - lastLockAttemptRef.current.ts < 5000;
                     const lockRoi = DEFAULT_CABIN_PRESET.lockRoi;
                     const lockRx = lockRoi.x + lockRoi.w / 2;
                     const lockRy = lockRoi.y + lockRoi.h / 2;
@@ -617,41 +673,69 @@ export function useAutoGameWatcher({
                       canvases.pillCanvas
                     );
 
-                    if (!alreadyGold) {
+                    if (!alreadyGold && !recentlyTriedLock) {
+                      lastLockAttemptRef.current = { key: lockAttemptKey, ts: Date.now() };
+                      const beforeLockSig = computeRoiSignature(
+                        frameEl,
+                        frameW,
+                        frameH,
+                        lockRoi,
+                        canvases.sigCanvas
+                      );
+                      // 遊戲在背景時明確切換 postmsg_cursor，絕不讓 seize 模式誤點使用者前景視窗！
+                      await window.overlayAPI.inputSetMode?.({
+                        mode: isBgNow ? 'postmsg_cursor' : 'seize',
+                      });
                       await window.overlayAPI.inputBindWindow?.({
                         title: 'AzurPromilia',
                         focus: !isBgNow,
                       });
+
+                      // 防雙擊開關安全協議：點一次後輪詢最多 1.15 秒，若鎖頭外觀已變化絕對不補點第二下（避免鎖完又點解鎖）！
                       let verifiedLocked = false;
+                      let maxVisualDiff = 0;
                       for (let attempt = 0; attempt < 2; attempt++) {
                         await window.overlayAPI.inputClickPct({
                           rx: lockRx,
                           ry: lockRy,
                           space: grabbed.frame.space,
                         });
-                        await new Promise((r) => setTimeout(r, 290));
-                        const chk = await grabGameFrameSmart({
-                          gameTitle: 'AzurPromilia',
-                          preferBgWindow: cfg.bgWindowCapture,
-                          fallbackVideo: videoRef.current,
-                          maxWidth: 1280,
-                        });
-                        if (
-                          chk.frame &&
-                          detectCabinLockGold(
+                        for (let poll = 0; poll < 4; poll++) {
+                          await new Promise((r) => setTimeout(r, 290));
+                          const chk = await grabGameFrameSmart({
+                            gameTitle: 'AzurPromilia',
+                            preferBgWindow: cfg.bgWindowCapture,
+                            fallbackVideo: videoRef.current,
+                            maxWidth: 1280,
+                          });
+                          if (!chk.frame) continue;
+                          if (
+                            detectCabinLockGold(
+                              chk.frame.el,
+                              chk.frame.w,
+                              chk.frame.h,
+                              lockRoi,
+                              canvases.pillCanvas
+                            )
+                          ) {
+                            verifiedLocked = true;
+                            break;
+                          }
+                          const curLockSig = computeRoiSignature(
                             chk.frame.el,
                             chk.frame.w,
                             chk.frame.h,
                             lockRoi,
-                            canvases.pillCanvas
-                          )
-                        ) {
-                          verifiedLocked = true;
-                          break;
+                            canvases.sigCanvas
+                          );
+                          const diff = diffSignatures(beforeLockSig, curLockSig);
+                          if (diff > maxVisualDiff) maxVisualDiff = diff;
                         }
+                        // 已驗證上鎖，或按鈕像素已明顯變化（代表第一下已被遊戲收到）→ 絕不再點第二下！
+                        if (verifiedLocked || maxVisualDiff >= 5.0) break;
                       }
 
-                      if (verifiedLocked) {
+                      if (verifiedLocked || maxVisualDiff >= 5.0) {
                         finalRes = { ...res, isLocked: true };
                         const lockMsg = `🔒 已自動鎖定極品：第${boxNo}箱「${res.speciesName}」【${badgeStr}】`;
                         setState((prev) => ({ ...prev, alertBanner: '' }));
@@ -662,10 +746,10 @@ export function useAutoGameWatcher({
                         setState((prev) => ({ ...prev, alertBanner: failMsg }));
                         pushLog('alert', failMsg, true);
                       }
-                    } else {
+                    } else if (alreadyGold) {
                       finalRes = { ...res, isLocked: true };
                     }
-                  } else if (!res.isLocked && hits.length > 0) {
+                  } else if (!res.isLocked && !inIgnoreList && hits.length > 0) {
                     const alertMsg = `🚨 第${boxNo}箱「${res.speciesName}」含【${badgeStr}】且尚未上鎖！快按鎖頭防放生！`;
                     setState((prev) => ({ ...prev, alertBanner: alertMsg }));
                     pushLog('alert', alertMsg, true);
@@ -680,8 +764,9 @@ export function useAutoGameWatcher({
                     );
                   }
 
-                  lastCabinKeyRef.current = `${boxNo}|${finalRes.speciesName}|${finalRes.level}|${potSig}|${finalRes.isLocked}`;
-                  onAddScannedSpecimen(finalRes, boxNo, `第${boxNo}箱`);
+                  lastCabinKeyRef.current = `${boxNo}|${finalRes.speciesName}|${finalRes.level}|${potSig}|${finalRes.isLocked}|${isSpeciesRare || isShinyHit ? 1 : 0}`;
+                  // slotLabel 傳空字串讓去重以「箱號+品種+等級+六維潛能」比對，避免把同箱所有奇波覆寫成同一筆！
+                  onAddScannedSpecimen(finalRes, boxNo, '');
                 }
               }
             }

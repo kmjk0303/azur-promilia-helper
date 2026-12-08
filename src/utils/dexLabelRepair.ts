@@ -15,17 +15,18 @@ export interface DexNo {
 
 export const formatDexNo = (n: DexNo) => `NO.${n.base}${n.suffix}`;
 
-/** 把 OCR 常見誤讀字元換回數字（只換在編號數字區，不動 A–F 變體字尾） */
+/** 把 OCR 常見誤讀字元換回數字（只在有 NO. 前綴時才做 I/L/|→1 替換，避免單純介面符號 "|" / "I" 被誤判成 NO.1！） */
 export function normalizeDexLabelText(raw: string): string {
   let t = raw.replace(/\s+/g, '').toUpperCase();
   // 「NO」本身的 0／Q 誤讀
   t = t.replace(/^[N][0OQD]/, 'NO');
   // 編號區：NO. 之後到字串尾
   const m = t.match(/^(NO\.?)(.*)$/);
-  const head = m ? 'NO.' : '';
-  let body = m ? m[2] : t;
-  body = body.replace(/[I|!\]\[L]/g, '1').replace(/(?<=\d)[OQ]|[OQ](?=\d)/g, '0');
-  return head + body;
+  if (!m) {
+    return t.replace(/(?<=\d)[OQ]|[OQ](?=\d)/g, '0');
+  }
+  const body = m[2].replace(/[I|!\]\[L]/g, '1').replace(/(?<=\d)[OQ]|[OQ](?=\d)/g, '0');
+  return 'NO.' + body;
 }
 
 export function parseDexLabel(raw: string): DexNo | null {

@@ -55,12 +55,18 @@ class WinOcrService {
       );
 
       this.proc = proc;
+      proc.stdin.on('error', () => { /* ignore EPIPE/EOF when worker exits */ });
       let resolved = false;
+      let stderrLog = '';
+      proc.stderr.setEncoding('utf8');
+      proc.stderr.on('data', (chunk) => {
+        stderrLog = (stderrLog + chunk).slice(-1200);
+      });
 
       const startupTimeout = setTimeout(() => {
         if (!resolved) {
           resolved = true;
-          reject(new Error('Windows OCR 啟動逾時'));
+          reject(new Error(`Windows OCR 啟動逾時${stderrLog ? ': ' + stderrLog.trim() : ''}`));
           // 逾時後砍掉卡住的程序並清除狀態，下次呼叫會重新啟動，而不是永遠回傳同一個失敗
           this.resetProc(proc);
         }
@@ -99,15 +105,15 @@ class WinOcrService {
       });
 
       proc.on('exit', () => {
-        if (this.proc !== proc) return; // 已被新程序取代
+        clearTimeout(startupTimeout);
+        if (!resolved) {
+          resolved = true;
+          reject(new Error(`Windows OCR 背景服務意外中止${stderrLog ? ': ' + stderrLog.trim() : ''}`));
+        }
+        if (this.proc !== proc) return; // 已被新程序取代或已 dispose
         this.proc = null;
         this.readyPromise = null;
         this.buffer = '';
-        if (!resolved) {
-          resolved = true;
-          clearTimeout(startupTimeout);
-          reject(new Error('Windows OCR 背景服務意外中止'));
-        }
         for (const [, entry] of this.pending) {
           clearTimeout(entry.timer);
           entry.resolve({ ok: false, error: 'OCR worker exited', text: '' });
@@ -131,7 +137,8 @@ class WinOcrService {
   async recognizeDataUrl(dataUrl, lang = 'zh-Hant', withBoxes = false) {
     try {
       await this.ensureStarted();
-      if (!this.proc || this.proc.killed) {
+      const proc = this.proc;
+      if (!proc || proc.killed || proc.stdin.destroyed || proc.stdin.writableEnded) {
         return { ok: false, error: 'Windows OCR 無法啟動', text: '' };
       }
 
@@ -141,12 +148,13 @@ class WinOcrService {
       return await new Promise((resolve) => {
         const timer = setTimeout(() => {
           this.pending.delete(id);
+          if (this.proc === proc) this.resetProc(proc);
           resolve({ ok: false, error: 'OCR 單次辨識逾時', text: '' });
         }, 8000);
 
         this.pending.set(id, { resolve, timer });
         try {
-          this.proc.stdin.write(
+          proc.stdin.write(
             JSON.stringify({ id, lang, b64, withBoxes: Boolean(withBoxes) }) + '\n',
             'utf8'
           );
@@ -166,6 +174,11 @@ class WinOcrService {
       this.proc = null;
       this.readyPromise = null;
       this.buffer = '';
+      for (const [, entry] of this.pending) {
+        clearTimeout(entry.timer);
+        entry.resolve({ ok: false, error: 'Windows OCR 服務重置', text: '' });
+      }
+      this.pending.clear();
     }
     try {
       forceKillProcessTree(proc);
@@ -205,9 +218,17 @@ class WinOcrService {
         resolve();
       });
       try {
-        proc.stdin.end();
+        if (!proc.stdin.destroyed && !proc.stdin.writableEnded) {
+          proc.stdin.end();
+        } else {
+          forceKillProcessTree(proc);
+          clearTimeout(timer);
+          resolve();
+        }
       } catch {
         forceKillProcessTree(proc);
+        clearTimeout(timer);
+        resolve();
       }
     });
   }

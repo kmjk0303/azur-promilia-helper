@@ -54,6 +54,7 @@ class AutoInputService {
       );
 
       this.proc = proc;
+      proc.stdin.on('error', () => { /* ignore EPIPE/EOF when worker exits */ });
       let resolved = false;
       let stderrLog = '';
       proc.stderr.setEncoding('utf8');
@@ -101,15 +102,15 @@ class AutoInputService {
       });
 
       proc.on('exit', () => {
-        if (this.proc !== proc) return; // 已被新程序取代
+        clearTimeout(timeout);
+        if (!resolved) {
+          resolved = true;
+          reject(new Error(`輸入輔助服務中止${stderrLog ? ': ' + stderrLog.trim() : ''}`));
+        }
+        if (this.proc !== proc) return; // 已被新程序取代或已 dispose
         this.proc = null;
         this.readyPromise = null;
         this.buffer = '';
-        if (!resolved) {
-          resolved = true;
-          clearTimeout(timeout);
-          reject(new Error(`輸入輔助服務中止${stderrLog ? ': ' + stderrLog.trim() : ''}`));
-        }
         for (const [, entry] of this.pending) {
           clearTimeout(entry.timer);
           entry.resolve({ ok: false, error: 'worker exited' });
@@ -133,18 +134,21 @@ class AutoInputService {
   async send(payload) {
     try {
       await this.ensureStarted();
-      if (!this.proc || this.proc.killed) {
+      const proc = this.proc;
+      if (!proc || proc.killed || proc.stdin.destroyed || proc.stdin.writableEnded) {
         return { ok: false, error: '輸入輔助未就緒' };
       }
       const id = this.nextId++;
       return await new Promise((resolve) => {
         const timer = setTimeout(() => {
           this.pending.delete(id);
+          // 單執行緒 worker 逾時卡住時主動重置，避免後續所有指令無限堆積
+          if (this.proc === proc) this.resetProc(proc);
           resolve({ ok: false, error: '操作逾時' });
         }, 5000);
         this.pending.set(id, { resolve, timer });
         try {
-          this.proc.stdin.write(JSON.stringify({ id, ...payload }) + '\n', 'utf8');
+          proc.stdin.write(JSON.stringify({ id, ...payload }) + '\n', 'utf8');
         } catch (err) {
           clearTimeout(timer);
           this.pending.delete(id);
@@ -171,6 +175,11 @@ class AutoInputService {
       this.proc = null;
       this.readyPromise = null;
       this.buffer = '';
+      for (const [, entry] of this.pending) {
+        clearTimeout(entry.timer);
+        entry.resolve({ ok: false, error: '輸入輔助服務重置' });
+      }
+      this.pending.clear();
     }
     try {
       forceKillProcessTree(proc);
@@ -210,9 +219,17 @@ class AutoInputService {
         resolve();
       });
       try {
-        proc.stdin.end();
+        if (!proc.stdin.destroyed && !proc.stdin.writableEnded) {
+          proc.stdin.end();
+        } else {
+          forceKillProcessTree(proc);
+          clearTimeout(timer);
+          resolve();
+        }
       } catch {
         forceKillProcessTree(proc);
+        clearTimeout(timer);
+        resolve();
       }
     });
   }

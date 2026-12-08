@@ -61,10 +61,6 @@ export async function scanAllDexOverviewPages(opts: FullDexScanOptions): Promise
         const f = await opts.getFrame();
         if (!f) return 'abort';
         const s = sigOf(f);
-        // TEMP debug
-        ((globalThis as unknown as { __turnDbg?: string[] }).__turnDbg ??= []).push(
-          `${Date.now() % 100000} d0=${diffSignatures(s, sig0).toFixed(1)} dl=${lastSig ? diffSignatures(s, lastSig).toFixed(1) : '-'} ${f.w}x${f.h}`
-        );
         if (diffSignatures(s, sig0) >= 6) changed = true;
         // 已翻頁且連續兩張畫面幾乎一樣 → 翻頁動畫結束
         if (changed && lastSig && diffSignatures(s, lastSig) < 2) return f;

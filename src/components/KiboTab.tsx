@@ -128,7 +128,7 @@ export const KiboTab: React.FC<KiboTabProps> = ({
   }, [kibos]);
 
   const allRegions = useMemo(() => {
-    const set = new Set([...REGIONS, ...kibos.map((k) => k.region)]);
+    const set = new Set([...REGIONS, ...kibos.map((k) => k.region)].filter(Boolean));
     return Array.from(set);
   }, [kibos]);
 
@@ -192,6 +192,8 @@ export const KiboTab: React.FC<KiboTabProps> = ({
     const cleaned: Omit<KiboEntry, 'id'> = {
       ...draft,
       name: draft.name.trim(),
+      capturedCount: Math.max(0, Math.min(99, Number(draft.capturedCount) || 0)),
+      targetCount: Math.max(1, Math.min(99, Number(draft.targetCount) || 5)),
       aliases: aliasInput
         .split(/[,，\s]+/)
         .map((s) => s.trim())
@@ -298,11 +300,19 @@ export const KiboTab: React.FC<KiboTabProps> = ({
                   title="補齊所有未建檔的官方 204 隻固定圖鑑 ID 與名稱（並自動清除非圖鑑雜訊，保留已掃進度）"
                   onClick={() => {
                     const mergedByNo = new Map<string, KiboEntry>();
+                    const customKept: KiboEntry[] = [];
                     let dropped = 0;
                     for (const k of kibos) {
                       const cat = resolveCatalogEntry(k.dexNo, k.name);
                       if (!cat) {
-                        dropped++;
+                        const isAutoJunk =
+                          /^(?:kibo-live-|kibo-ocr-|kibo-cat-)/.test(k.id || '') ||
+                          /(?:連掃|辨識|總覽|黑影)/.test(k.notes || '');
+                        if (isAutoJunk) {
+                          dropped++;
+                        } else {
+                          customKept.push(k);
+                        }
                         continue;
                       }
                       const prev = mergedByNo.get(cat.dexNo);
@@ -319,6 +329,12 @@ export const KiboTab: React.FC<KiboTabProps> = ({
                           ...prev,
                           capturedCount: Math.max(prev.capturedCount, k.capturedCount),
                           imageDataUrl: prev.imageDataUrl || k.imageDataUrl,
+                          region: prev.region || k.region,
+                          habitatDetails: prev.habitatDetails || k.habitatDetails,
+                          habitatImageDataUrl: prev.habitatImageDataUrl || k.habitatImageDataUrl,
+                          traits: Array.from(new Set([...(prev.traits || []), ...(k.traits || [])])),
+                          homesteadJobs: prev.homesteadJobs?.length ? prev.homesteadJobs : k.homesteadJobs,
+                          notes: prev.notes || k.notes,
                         });
                       }
                     }
@@ -345,14 +361,14 @@ export const KiboTab: React.FC<KiboTabProps> = ({
                         notes: `固定圖鑑名單（${c.stage || '星臨圖志'}）`,
                       });
                     }
-                    const next = Array.from(mergedByNo.values()).sort((a, b) =>
+                    const next = [...Array.from(mergedByNo.values()), ...customKept].sort((a, b) =>
                       compareCatalogDexNo(a.dexNo, b.dexNo)
                     );
                     onChangeKibos(next);
                     onToast(
                       `✅ 已對齊官方 ${KIBO_DEX_CATALOG.length} 隻固定圖鑑（補齊 ${added} 隻${
                         dropped > 0 ? `、清除異常雜訊 ${dropped} 筆` : ''
-                      }，原有進度完整保留）`
+                      }${customKept.length > 0 ? `、保留自訂 ${customKept.length} 隻` : ''}）`
                     );
                   }}
                 >

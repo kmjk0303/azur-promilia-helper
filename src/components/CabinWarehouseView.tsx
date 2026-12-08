@@ -242,6 +242,8 @@ export const CabinWarehouseView: React.FC<CabinWarehouseViewProps> = ({
                 setProtectFilter('danger');
                 setMinGrade('all');
                 setSpeciesFilter('全部');
+                setSearch('');
+                setStatFilter('any');
               }}
             >
               🚨 一鍵看這 {dangerCount} 隻危險極品

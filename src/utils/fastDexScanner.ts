@@ -120,7 +120,7 @@ export interface CabinScannerPreset {
 export const DEFAULT_CABIN_PRESET: CabinScannerPreset = {
   nameRoi: { x: 0.676, y: 0.138, w: 0.128, h: 0.029 },
   potentialRoi: { x: 0.585, y: 0.255, w: 0.215, h: 0.295 },
-  lockRoi: { x: 0.805, y: 0.14, w: 0.022, h: 0.03 },
+  lockRoi: { x: 0.801, y: 0.136, w: 0.032, h: 0.04 },
   boxTitleRoi: { x: 0.048, y: 0.912, w: 0.112, h: 0.042 },
   traitsRoi: { x: 0.652, y: 0.715, w: 0.296, h: 0.125 },
   radarVertices: {
@@ -484,9 +484,9 @@ export function detectCabinLockGold(
     const r = d[i];
     const g = d[i + 1];
     const b = d[i + 2];
-    if (r > 195 && g > 155 && b < 155 && r - b > 55) gold++;
+    if (r > 185 && g > 145 && b < 170 && r - b > 42) gold++;
   }
-  return gold / tot >= 0.04;
+  return gold / tot >= 0.025;
 }
 
 /**
@@ -1223,13 +1223,11 @@ export class WarmDexOcrEngine {
     this.initPromise = (async () => {
       await this.dispose();
       this.currentLang = lang;
-      let useWindows = false;
 
       if (preferredBackend === 'windows' && window.overlayAPI?.winOcrInfo) {
         onProgress?.('正在連線 Windows 內建繁中神經 OCR 核心（離線極速）...', 35);
         const info = await window.overlayAPI.winOcrInfo();
         if (info.ok && info.languages.some((l) => l.toLowerCase().startsWith('zh'))) {
-          useWindows = true;
           this.activeBackend = 'windows';
           this.ready = true;
           onProgress?.(
@@ -1345,7 +1343,9 @@ export class WarmDexOcrEngine {
     };
     cropRoiForOcr(source, srcW, srcH, idPrefixRoi, 'lightBg', canvases.nameCanvas);
     let rawNameText = await this.recognizeAlnum(canvases.nameCanvas);
-    const parsedIdOnly = parseDexLabel(rawNameText);
+    // 前綴短框極速路徑必須真的讀到 NO. 開頭，避免畫面雜訊數字直接誤當成 NO.X 覆寫為 5/5
+    const hasNoPrefix = /N[O0QD]/i.test(rawNameText);
+    const parsedIdOnly = hasNoPrefix ? parseDexLabel(rawNameText) : null;
     const candidateId = parsedIdOnly ? formatDexNo(parsedIdOnly) : '';
     let catalogHit = candidateId ? lookupKiboCatalog(candidateId) : null;
 

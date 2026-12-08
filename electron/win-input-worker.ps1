@@ -83,7 +83,9 @@ public static class Win32Input {
   public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
   [DllImport("user32.dll")]
-  public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+  public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+  public const uint SMTO_ABORTIFHUNG = 0x0002;
 
   [DllImport("user32.dll")]
   public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -151,8 +153,12 @@ public static class Win32Input {
 
   private static void DispatchMsg(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, bool useSend) {
     if (hWnd == IntPtr.Zero) return;
-    if (useSend) SendMessage(hWnd, msg, wParam, lParam);
-    else PostMessage(hWnd, msg, wParam, lParam);
+    if (useSend) {
+      IntPtr dummy;
+      SendMessageTimeout(hWnd, msg, wParam, lParam, SMTO_ABORTIFHUNG, 600, out dummy);
+    } else {
+      PostMessage(hWnd, msg, wParam, lParam);
+    }
   }
 
   // Full ok-script style activation chain: convinces background windows they are active & focused
@@ -245,7 +251,7 @@ public static class Win32Input {
         exact = hWnd;
         return false;
       }
-      if (partial == IntPtr.Zero && (lowerTitle.Contains(lowerNeedle) || lowerNeedle.Contains(lowerTitle))) {
+      if (partial == IntPtr.Zero && (lowerTitle.Contains(lowerNeedle) || (lowerTitle.Length >= 3 && lowerNeedle.Contains(lowerTitle)))) {
         partial = hWnd;
       }
       return true;
@@ -663,24 +669,29 @@ public static class Win32Input {
       if (_wgcD3dDev == IntPtr.Zero || _wgcWinrtDev == IntPtr.Zero) {
         int fl;
         int hr0 = D3D11CreateDevice(IntPtr.Zero, 1, IntPtr.Zero, 0x20, IntPtr.Zero, 0, 7, out _wgcD3dDev, out fl, out _wgcD3dCtx);
-        if (hr0 != 0) { _wgcDisabled = true; return false; }
+        if (hr0 != 0) { ReleaseAll(); _wgcDisabled = true; return false; }
         Guid gDxgi = IID_IDXGIDevice;
         IntPtr dxgi;
-        if (Marshal.QueryInterface(_wgcD3dDev, ref gDxgi, out dxgi) != 0) { _wgcDisabled = true; return false; }
+        if (Marshal.QueryInterface(_wgcD3dDev, ref gDxgi, out dxgi) != 0) { ReleaseAll(); _wgcDisabled = true; return false; }
         int hr1 = CreateDirect3D11DeviceFromDXGIDevice(dxgi, out _wgcWinrtDev);
         Marshal.Release(dxgi);
-        if (hr1 != 0) { _wgcDisabled = true; return false; }
+        if (hr1 != 0) { ReleaseAll(); _wgcDisabled = true; return false; }
       }
 
       if (_wgcHwnd == topHwnd && _wgcPool != IntPtr.Zero && _wgcSession != IntPtr.Zero && IsWindow(topHwnd)) {
         SizeInt32 curSz;
         if (VTable<GetSizeDel>(_wgcItem, 7)(_wgcItem, out curSz) == 0 && curSz.Width > 0 && curSz.Height > 0) {
           if (curSz.Width != _wgcPoolSize.Width || curSz.Height != _wgcPoolSize.Height) {
-            VTable<RecreatePoolDel>(_wgcPool, 6)(_wgcPool, _wgcWinrtDev, 87, 2, curSz);
-            _wgcPoolSize = curSz;
-            InvalidateWgcCache();
+            int hrRec = VTable<RecreatePoolDel>(_wgcPool, 6)(_wgcPool, _wgcWinrtDev, 87, 2, curSz);
+            if (hrRec == 0) {
+              _wgcPoolSize = curSz;
+              InvalidateWgcCache();
+              return true;
+            }
+            // Fall through to full reset if Recreate fails (e.g. device lost)
+          } else {
+            return true;
           }
-          return true;
         }
       }
 
@@ -814,7 +825,7 @@ public static class Win32Input {
         System.Threading.Thread.Sleep(8);
       }
       if (latest == IntPtr.Zero) {
-        if (_wgcLastCache != null && (Environment.TickCount - _wgcLastCacheTick) < 1200) {
+        if (_wgcLastCache != null && ((DateTime.UtcNow.Ticks - _wgcLastCacheTick) < 1200L * TimeSpan.TicksPerMillisecond)) {
           return _wgcLastCache;
         }
         return null;
@@ -840,7 +851,7 @@ public static class Win32Input {
         if (outer != null && cli != null && cli[2] >= 100 && cli[3] >= 100) {
           cropX = Math.Max(0, cli[0] - outer[0]);
           cropY = Math.Max(0, cli[1] - outer[1]);
-          if (cropX < (int)desc.Width && cropY < (int)desc.Height) {
+          if (cropX + 100 <= (int)desc.Width && cropY + 100 <= (int)desc.Height) {
             cw = (uint)Math.Max(100, Math.Min((int)desc.Width - cropX, cli[2]));
             ch = (uint)Math.Max(100, Math.Min((int)desc.Height - cropY, cli[3]));
           } else {
@@ -856,6 +867,7 @@ public static class Win32Input {
             Usage = 3, BindFlags = 0, CPUAccessFlags = 0x20000, MiscFlags = 0
           };
           if (VTable<CreateTexture2DDel>(_wgcD3dDev, 5)(_wgcD3dDev, ref sdesc, IntPtr.Zero, out _wgcStaging) != 0) {
+            ReleaseAll();
             return null;
           }
           _wgcStagingW = cw; _wgcStagingH = ch;
@@ -866,6 +878,7 @@ public static class Win32Input {
 
         D3D11_MAPPED_SUBRESOURCE mapped;
         if (VTable<MapDel>(_wgcD3dCtx, 14)(_wgcD3dCtx, _wgcStaging, 0, 1, 0, out mapped) != 0 || mapped.pData == IntPtr.Zero) {
+          ReleaseAll();
           return null;
         }
         try {
@@ -884,7 +897,7 @@ public static class Win32Input {
             var res = EncodeBitmapResult(bmp, (int)cw, (int)ch, maxWidth, "wgc");
             if (!res.IsBlack) {
               _wgcLastCache = res;
-              _wgcLastCacheTick = Environment.TickCount;
+              _wgcLastCacheTick = DateTime.UtcNow.Ticks;
             }
             return res;
           }
@@ -898,7 +911,7 @@ public static class Win32Input {
         SafeCloseRelease(ref latest);
       }
     } catch {
-      ResetWgcSession();
+      ReleaseAll();
       return null;
     }
   }
@@ -1193,6 +1206,7 @@ while ($true) {
     [Console]::Out.WriteLine(($resp | ConvertTo-Json -Compress))
     [Console]::Out.Flush()
   } catch {
+    if ($reqId -eq 0 -and $line -match '"id"\s*:\s*(\d+)') { $reqId = [int]$Matches[1] }
     $errResp = @{ id = $reqId; ok = $false; error = $_.Exception.Message }
     [Console]::Out.WriteLine(($errResp | ConvertTo-Json -Compress))
     [Console]::Out.Flush()

@@ -54,7 +54,7 @@ if (!gotLock) {
   process.exit(0);
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (!mainWindow.isVisible()) mainWindow.show();
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
@@ -95,9 +95,13 @@ function toggleMiniMode(forceValue) {
   const nextMini = typeof forceValue === 'boolean' ? forceValue : !isMiniMode;
   if (nextMini === isMiniMode) return;
 
+  if (mainWindow.isMinimized()) mainWindow.restore();
+
   if (nextMini) {
     const b = mainWindow.getBounds();
-    savedFullBounds = { width: b.width, height: b.height, x: b.x, y: b.y };
+    if (b.x > -10000 && b.y > -10000 && b.width >= 300 && b.height >= 200) {
+      savedFullBounds = { width: b.width, height: b.height, x: b.x, y: b.y };
+    }
     isMiniMode = true;
     mainWindow.setMinimumSize(340, 72);
     const display = screen.getDisplayMatching(b);
@@ -108,23 +112,30 @@ function toggleMiniMode(forceValue) {
   } else {
     isMiniMode = false;
     mainWindow.setMinimumSize(760, 520);
+    const primaryWork = screen.getPrimaryDisplay().workArea;
+    const w = Math.max(820, savedFullBounds.width || 1120);
+    const h = Math.max(580, savedFullBounds.height || 740);
+    const validPos = typeof savedFullBounds.x === 'number' && savedFullBounds.x > -10000 && typeof savedFullBounds.y === 'number' && savedFullBounds.y > -10000;
     mainWindow.setBounds({
-      width: Math.max(820, savedFullBounds.width || 1120),
-      height: Math.max(580, savedFullBounds.height || 740),
-      x: savedFullBounds.x,
-      y: savedFullBounds.y,
+      width: w,
+      height: h,
+      x: validPos ? savedFullBounds.x : primaryWork.x + Math.max(0, Math.round((primaryWork.width - w) / 2)),
+      y: validPos ? savedFullBounds.y : primaryWork.y + Math.max(0, Math.round((primaryWork.height - h) / 2)),
     });
   }
   sendOverlayState();
 }
 
+let hideOverlayDepth = 0;
 async function captureScreenInternal({ sourceId = null, hideOverlay = true } = {}) {
-  const wasVisible = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible();
-  const prevOpacity = currentOpacity;
+  const shouldHide = Boolean(hideOverlay && mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
 
   try {
-    if (hideOverlay && mainWindow && !mainWindow.isDestroyed() && wasVisible) {
-      mainWindow.setOpacity(0);
+    if (shouldHide) {
+      hideOverlayDepth++;
+      if (hideOverlayDepth === 1 && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setOpacity(0);
+      }
       await new Promise((r) => setTimeout(r, 140));
     }
 
@@ -162,8 +173,11 @@ async function captureScreenInternal({ sourceId = null, hideOverlay = true } = {
   } catch (err) {
     return { ok: false, error: err?.message || String(err) };
   } finally {
-    if (hideOverlay && mainWindow && !mainWindow.isDestroyed() && wasVisible) {
-      mainWindow.setOpacity(prevOpacity);
+    if (shouldHide) {
+      hideOverlayDepth = Math.max(0, hideOverlayDepth - 1);
+      if (hideOverlayDepth === 0 && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setOpacity(currentOpacity);
+      }
     }
   }
 }
@@ -173,6 +187,8 @@ async function triggerQuickCapture() {
   if (isClickThrough) toggleClickThrough(false);
   if (isMiniMode) toggleMiniMode(false);
   const result = await captureScreenInternal({ hideOverlay: true });
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
   if (!mainWindow.isVisible()) mainWindow.show();
   mainWindow.focus();
   mainWindow.webContents.send('capture:quick-result', result);
@@ -249,10 +265,6 @@ function createOrToggleMapOverlay(forceOpen) {
     if (shouldShow) {
       mapOverlayWindow.show();
       mapOverlayWindow.setAlwaysOnTop(true, 'screen-saver');
-      mapOverlayWindow.webContents.send('map-overlay:state', {
-        visible: true,
-        clickThrough: mapOverlayClickThrough,
-      });
     } else {
       mapOverlayWindow.hide();
     }
@@ -332,7 +344,7 @@ function registerShortcuts() {
   });
 
   globalShortcut.register('Alt+S', () => {
-    triggerQuickCapture();
+    triggerQuickCapture().catch(() => {});
   });
 
   globalShortcut.register('Alt+G', () => {
@@ -357,9 +369,16 @@ function createTray() {
       {
         label: '顯示 / 隱藏視窗 (Alt+X)',
         click: () => {
-          if (!mainWindow) return;
-          if (mainWindow.isVisible()) mainWindow.hide();
-          else mainWindow.show();
+          if (!mainWindow || mainWindow.isDestroyed()) return;
+          if (mainWindow.isMinimized()) {
+            mainWindow.restore();
+            mainWindow.show();
+            mainWindow.focus();
+          } else if (mainWindow.isVisible()) {
+            mainWindow.hide();
+          } else {
+            mainWindow.show();
+          }
         },
       },
       {
@@ -372,7 +391,7 @@ function createTray() {
       },
       {
         label: '一鍵截圖辨識計算 (Alt+S)',
-        click: () => triggerQuickCapture(),
+        click: () => { triggerQuickCapture().catch(() => {}); },
       },
       {
         label: '開啟 / 關閉遊戲內地圖覆蓋層 (Alt+G)',
@@ -389,9 +408,10 @@ function createTray() {
     ]);
     tray.setContextMenu(contextMenu);
     tray.on('click', () => {
-      if (!mainWindow) return;
-      if (mainWindow.isVisible()) mainWindow.focus();
-      else mainWindow.show();
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      if (!mainWindow.isVisible()) mainWindow.show();
+      mainWindow.focus();
     });
   } catch (e) {
     console.error('Tray init error:', e);
@@ -445,7 +465,7 @@ ipcMain.handle('overlay:set-capture-invisible', (_, value) => {
 
 ipcMain.on('overlay:set-ignore-mouse-temp', (_, ignore) => {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (!isClickThrough) return;
+  if (!isClickThrough || passThroughDepth > 0) return;
   if (ignore) {
     mainWindow.setIgnoreMouseEvents(true, { forward: true });
   } else {
@@ -527,13 +547,12 @@ let passThroughDepth = 0;
 async function withOverlayPassThrough(fn) {
   const wins = [mainWindow, mapOverlayWindow].filter((w) => w && !w.isDestroyed() && w.isVisible());
   passThroughDepth++;
-  if (passThroughDepth === 1) {
-    for (const w of wins) w.setIgnoreMouseEvents(true, { forward: true });
-  }
+  // 自動操作期間完全忽略滑鼠（不 forward mousemove），避免游標掠過覆蓋條觸發解除穿透
+  for (const w of wins) w.setIgnoreMouseEvents(true);
   try {
     return await fn();
   } finally {
-    passThroughDepth--;
+    passThroughDepth = Math.max(0, passThroughDepth - 1);
     if (passThroughDepth === 0) {
       if (mainWindow && !mainWindow.isDestroyed()) {
         if (isClickThrough) mainWindow.setIgnoreMouseEvents(true, { forward: true });
@@ -664,7 +683,22 @@ ipcMain.handle('storage:save', async (event, data) => {
   // 本次寫檔的結果要回報給呼叫端；佇列本身則吞掉錯誤，避免一次失敗卡死之後所有存檔
   const thisWrite = saveQueuePromise.then(async () => {
     await fs.promises.writeFile(tmpPath, payload, 'utf-8');
-    await fs.promises.rename(tmpPath, filePath);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await fs.promises.rename(tmpPath, filePath);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') && attempt < 2) {
+          await new Promise((r) => setTimeout(r, 80 * (attempt + 1)));
+          continue;
+        }
+        break;
+      }
+    }
+    if (lastErr) throw lastErr;
   });
   saveQueuePromise = thisWrite.catch(() => {});
 
@@ -691,7 +725,7 @@ ipcMain.handle('map-overlay:set-click-through', (_, value) => {
 
 ipcMain.on('map-overlay:set-ignore-temp', (_, ignore) => {
   if (!mapOverlayWindow || mapOverlayWindow.isDestroyed()) return;
-  if (!mapOverlayClickThrough) return;
+  if (!mapOverlayClickThrough || passThroughDepth > 0) return;
   if (ignore) {
     mapOverlayWindow.setIgnoreMouseEvents(true, { forward: true });
   } else {
@@ -701,7 +735,11 @@ ipcMain.on('map-overlay:set-ignore-temp', (_, ignore) => {
 
 ipcMain.handle('shell:open-external', async (_, url) => {
   try {
-    await shell.openExternal(String(url));
+    const parsed = new URL(String(url));
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, error: '不支援的外部網址協定' };
+    }
+    await shell.openExternal(parsed.toString());
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err?.message || String(err) };

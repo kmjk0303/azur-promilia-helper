@@ -38,6 +38,7 @@ import { FastCabinScanResult, FastDexScanResult } from '../utils/fastDexScanner'
 import { LiveDexScannerPanel, LiveScanMode, LiveScanStatus } from './LiveDexScannerPanel';
 
 interface OcrCaptureTabProps {
+  isActive?: boolean;
   data: AppData;
   incomingImage: { dataUrl: string; sourceName?: string; ts: number } | null;
   autoStartLiveRequest?: { mode: LiveScanMode; ts: number } | null;
@@ -64,6 +65,7 @@ interface RectPct {
 }
 
 export const OcrCaptureTab: React.FC<OcrCaptureTabProps> = React.memo(({
+  isActive = true,
   data,
   incomingImage,
   autoStartLiveRequest,
@@ -128,8 +130,9 @@ export const OcrCaptureTab: React.FC<OcrCaptureTabProps> = React.memo(({
     }
   }, [incomingImage]);
 
-  // 支援 Ctrl+V 直接貼上截圖
+  // 支援 Ctrl+V 直接貼上截圖（僅在「自動掃描」分頁啟動時攔截，避免干擾其他分頁的剪貼簿操作）
   useEffect(() => {
+    if (!isActive) return;
     const onPaste = (e: ClipboardEvent) => {
       const items = e.clipboardData?.items;
       if (!items) return;
@@ -140,6 +143,7 @@ export const OcrCaptureTab: React.FC<OcrCaptureTabProps> = React.memo(({
           const reader = new FileReader();
           reader.onload = () => {
             if (typeof reader.result === 'string') {
+              setCaptureSubTab('manual');
               setImageUrl(reader.result);
               setSourceLabel('剪貼簿貼上截圖');
               setCropRect(null);
@@ -155,7 +159,7 @@ export const OcrCaptureTab: React.FC<OcrCaptureTabProps> = React.memo(({
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [onToast]);
+  }, [isActive, onToast]);
 
   const runParsers = (text: string) => {
     setKiboMatches(parseKiboOcr(text, data.kibos));
@@ -239,11 +243,12 @@ export const OcrCaptureTab: React.FC<OcrCaptureTabProps> = React.memo(({
     e.target.value = '';
   };
 
-  // 滑鼠框選事件
+  // 滑鼠框選事件（以實際渲染的 <img> 邊界為準，避免直圖/方圖被外層容器拉伸偏移）
   const getRelativePos = (e: React.MouseEvent) => {
-    const el = stageRef.current;
+    const el = imgRef.current || stageRef.current;
     if (!el) return { x: 0, y: 0 };
     const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
     const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
     return { x, y };
@@ -376,9 +381,12 @@ export const OcrCaptureTab: React.FC<OcrCaptureTabProps> = React.memo(({
           },
         });
 
-        const res = await worker.recognize(processedUrl);
-        text = res.data.text;
-        await worker.terminate();
+        try {
+          const res = await worker.recognize(processedUrl);
+          text = res.data.text;
+        } finally {
+          await worker.terminate();
+        }
       }
 
       setRawText(text);
@@ -418,21 +426,21 @@ export const OcrCaptureTab: React.FC<OcrCaptureTabProps> = React.memo(({
       const created: KiboEntry[] = newItems
         .filter((m) => !existingNames.has(m.kiboName))
         .map((m, idx) => ({
-          id: `kibo-ocr-${Date.now()}-${idx}`,
+          id: `kibo-manual-ocr-${Date.now()}-${idx}`,
           dexNo: 'NO.---',
           name: m.kiboName,
           aliases: [],
           family: '未分類',
           elements: ['通用'],
-          region: '未填寫',
+          region: '',
           tier: 'T1',
           combatRole: '',
           mountType: '無',
           homesteadJobs: [],
           traits: [],
-          capturedCount: m.detectedCount,
-          targetCount: m.targetCount || 5,
-          notes: '由截圖辨識自動建立',
+          capturedCount: Math.max(0, m.detectedCount),
+          targetCount: Math.max(1, m.targetCount || 5),
+          notes: '手動確認新增',
         }));
       return [...created, ...updated];
     });
@@ -462,7 +470,7 @@ export const OcrCaptureTab: React.FC<OcrCaptureTabProps> = React.memo(({
       itemName: p.name,
       rarity: p.rarity,
       isUp: p.rarity === 5,
-      pityAtPull: data.gacha.pity.limited,
+      pityAtPull: Math.max(1, data.gacha.pity.limited || 1),
       date: new Date().toISOString().slice(0, 10),
     }));
     onApplyGacha({
@@ -471,6 +479,9 @@ export const OcrCaptureTab: React.FC<OcrCaptureTabProps> = React.memo(({
       standardTickets: gachaMatch.standardTickets,
       addRecords: addRecords.length ? addRecords : undefined,
     });
+    if (addRecords.length) {
+      setGachaMatch((prev) => ({ ...prev, detectedPulls: [] }));
+    }
     onToast('已將辨識出的星石 / 抽卡紀錄同步至抽卡計算器！');
   };
 
@@ -661,6 +672,7 @@ export const OcrCaptureTab: React.FC<OcrCaptureTabProps> = React.memo(({
             <div
               ref={stageRef}
               className="cropper-stage"
+              style={{ alignSelf: 'flex-start', width: 'fit-content' }}
               onMouseDown={onMouseDownStage}
               onMouseMove={onMouseMoveStage}
               onMouseUp={onMouseUpStage}

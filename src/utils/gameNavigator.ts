@@ -992,8 +992,13 @@ export async function navigateToTargetPage(opts: NavigateOptions): Promise<Navig
         message: `✅ 已抵達「${targetLabel}」`,
       };
     }
-    // 對於家園/商城/委託/星源之庭等 ESC 選單一級目標，點擊後只要離開 ESC 主選單即視為抵達（避免家園傳送進入 3D 場景又被誤判大世界）
-    if (clickedEscGenericTarget && detected.page !== 'esc_menu') {
+    // 僅針對點擊 ESC 選單後會傳送進入 3D 場景的「家園」目標（無 2D 頁面標題），離開 ESC 主選單即視為抵達；
+    // 其餘有明確 titleKeywords 的子頁面（如家園中樞、背包、商城等）必須真的匹配標題，避免誤在大世界執行點擊！
+    if (
+      clickedEscGenericTarget &&
+      detected.page !== 'esc_menu' &&
+      (opts.target === 'homestead' || !targetMeta?.titleKeywords?.length)
+    ) {
       return {
         ok: true,
         finalPage: detected.page,
@@ -1215,7 +1220,6 @@ export async function navigateToTargetPage(opts: NavigateOptions): Promise<Navig
         triedOverworldHotkey = true;
         opts.onStatus(`🧭 [${step}/${maxSteps}] 在大世界畫面 → 按快捷鍵直達「${targetLabel}」...`);
         await api.inputKeyTap({ vk: targetMeta.overworldHotkeyVk });
-        clickedEscGenericTarget = true;
         await opts.sleepCheckAbort(900);
         continue;
       }

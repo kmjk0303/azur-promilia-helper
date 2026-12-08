@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -51,10 +51,23 @@ export const MapOverlayApp: React.FC = () => {
   const [onlineOpacity, setOnlineOpacity] = useState<number>(0.88);
   const [searchRef, setSearchRef] = useState<string>('');
   const [toast, setToast] = useState<string>('');
+  const toastTimerRef = useRef<number | null>(null);
+  const latestDataRef = useRef<AppData>(data);
+  latestDataRef.current = data;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(''), 2600);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast('');
+    }, 2600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
   }, []);
 
   // 載入與同步主視窗資料
@@ -69,7 +82,13 @@ export const MapOverlayApp: React.FC = () => {
     });
 
     const off = window.overlayAPI?.onDataSynced?.((incoming) => {
-      setData(mergeWithDefaults(incoming));
+      const merged = mergeWithDefaults(incoming);
+      setData(merged);
+      setSelectedMapId((prev) =>
+        merged.habitatMaps.some((m) => m.id === prev)
+          ? prev
+          : merged.habitatMaps[0]?.id || prev
+      );
     });
     return () => off?.();
   }, []);
@@ -101,11 +120,10 @@ export const MapOverlayApp: React.FC = () => {
   };
 
   const persistUpdate = useCallback((updater: (prev: AppData) => AppData) => {
-    setData((prev) => {
-      const next = updater(prev);
-      saveAppData(next);
-      return next;
-    });
+    const next = updater(latestDataRef.current);
+    latestDataRef.current = next;
+    setData(next);
+    saveAppData(next);
   }, []);
 
   const kiboById = useMemo(() => new Map(data.kibos.map((k) => [k.id, k])), [data.kibos]);
@@ -370,7 +388,15 @@ export const MapOverlayApp: React.FC = () => {
                       <button
                         className="btn btn-success btn-sm"
                         style={{ flex: 1 }}
-                        onClick={() => incrementKibo(k.id)}
+                        onClick={() => {
+                          const willComplete = k.capturedCount + 1 >= k.targetCount;
+                          incrementKibo(k.id);
+                          // 若滿 5 隻後圖釘會立刻消失卸載，主動恢復穿透避免滑鼠永遠卡死在覆蓋層上！
+                          if (willComplete && filterKind !== 'all') {
+                            setSelectedPinId(null);
+                            leaveInteractive();
+                          }
+                        }}
                       >
                         <Check size={12} /> 抓到 +1
                       </button>
@@ -382,6 +408,7 @@ export const MapOverlayApp: React.FC = () => {
                             habitatPins: prev.habitatPins.filter((x) => x.id !== pin.id),
                           }));
                           setSelectedPinId(null);
+                          leaveInteractive();
                         }}
                       >
                         <Trash2 size={12} />
@@ -712,7 +739,10 @@ export const MapOverlayApp: React.FC = () => {
             <button
               className="icon-btn"
               style={{ padding: '2px 5px' }}
-              onClick={() => setShowSidebar(false)}
+              onClick={() => {
+                setShowSidebar(false);
+                leaveInteractive();
+              }}
             >
               <X size={12} />
             </button>

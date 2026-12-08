@@ -74,6 +74,14 @@ export const HabitatMapView: React.FC<HabitatMapViewProps> = ({
     }
   }, [maps, selectedMapId]);
 
+  useEffect(() => {
+    if (kibos.length > 0 && (!placeKiboId || !kibos.some((k) => k.id === placeKiboId))) {
+      setPlaceKiboId(kibos[0].id);
+    } else if (kibos.length === 0 && placeKiboId) {
+      setPlaceKiboId('');
+    }
+  }, [kibos, placeKiboId]);
+
   const currentMap = useMemo(
     () => maps.find((m) => m.id === selectedMapId) || maps[0] || null,
     [maps, selectedMapId]

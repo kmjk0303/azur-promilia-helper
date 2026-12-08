@@ -287,7 +287,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                           <div className="progress-track" style={{ width: 110, height: 5 }}>
                             <div
                               className="progress-fill"
-                              style={{ width: `${(k.capturedCount / k.targetCount) * 100}%` }}
+                              style={{ width: `${Math.min(100, (k.capturedCount / Math.max(1, k.targetCount)) * 100)}%` }}
                             />
                           </div>
                           <span className="tag tag-rose" style={{ fontSize: 10.5 }}>

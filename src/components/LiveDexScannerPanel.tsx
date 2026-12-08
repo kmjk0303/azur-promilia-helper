@@ -119,7 +119,7 @@ interface CabinLogItem {
 type ScanLogItem = DexLogItem | CabinLogItem;
 
 const DEX_PRESET_KEY = 'azur_promilia_dex_roi_preset_v2';
-const CABIN_PRESET_KEY = 'azur_promilia_cabin_roi_preset_v3';
+const CABIN_PRESET_KEY = 'azur_promilia_cabin_roi_preset_v4';
 const CABIN_LOCK_RULES_KEY = 'azur_promilia_cabin_lock_rules_v1';
 
 type CabinUnlockMode = 'list_only' | 'no_high_potential' | 'below_grade';
@@ -232,6 +232,10 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
 
   // 🤖 腳本自動連掃設定與狀態
   const [isScriptRunning, setIsScriptRunning] = useState<boolean>(false);
+  const isScriptRunningRef = useRef<boolean>(false);
+  useEffect(() => {
+    isScriptRunningRef.current = isScriptRunning;
+  }, [isScriptRunning]);
   const [scriptStatusText, setScriptStatusText] = useState<string>('');
   const [scriptInputMode, setScriptInputMode] = useState<
     'seize' | 'postmsg' | 'sendmsg' | 'postmsg_cursor' | 'sendmsg_cursor'
@@ -426,23 +430,21 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
     refreshSources();
   }, [refreshSources]);
 
-  // 監聽全域緊急停止熱鍵（F10 / Alt+Q）
+  // 監聽全域緊急停止熱鍵（F10 / Alt+Q）— 只設中止旗標，由執行中腳本的 finally 唯一負責解鎖 isScriptRunning，避免雙腳本重疊！
   useEffect(() => {
     const api = window.overlayAPI;
     if (!api?.onScriptEmergencyStop) return;
     return api.onScriptEmergencyStop(() => {
-      if (isScriptRunning || !scriptAbortRef.current) {
+      if (isScriptRunningRef.current) {
         scriptAbortRef.current = true;
-        setIsScriptRunning(false);
-        setScriptStatusText('🛑 已透過 F10 / Alt+Q 緊急停止腳本！');
-        onToast('🛑 腳本連掃已緊急停止！');
+        setScriptStatusText('🛑 正在透過 F10 / Alt+Q 緊急停止腳本...');
+        onToast('🛑 已送出急停訊號，腳本將立刻停止！');
       }
     });
-  }, [isScriptRunning, onToast]);
+  }, [onToast]);
 
   const stopLiveScan = useCallback(() => {
     scriptAbortRef.current = true;
-    setIsScriptRunning(false);
     if (loopTimerRef.current) {
       window.clearInterval(loopTimerRef.current);
       loopTimerRef.current = null;
@@ -455,13 +457,12 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
       try { videoRef.current.pause(); } catch {}
       videoRef.current.srcObject = null;
     }
-    window.overlayAPI?.setCaptureInvisible?.(false);
     window.overlayAPI?.releaseBgCapture?.().catch(() => {});
     setIsStreaming(false);
     setActiveAlertBanner('');
     setEngineMsg('已停止連掃，已歸還擷取資源');
     onStatusChange?.({
-      running: false,
+      running: isScriptRunningRef.current,
       mode: modeRef.current,
       scannedCount: scanLogs.length,
       lastText: '',
@@ -1049,10 +1050,9 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
       onToast('跨頁導航需在桌面版 (.exe) 使用');
       return;
     }
-    if (isScriptRunning) {
+    if (isScriptRunningRef.current) {
       scriptAbortRef.current = true;
-      setIsScriptRunning(false);
-      setScriptStatusText('🛑 已停止導航');
+      setScriptStatusText('🛑 正在停止導航...');
       return;
     }
     if (target === 'custom_text' && !(customText || '').trim()) {
@@ -1062,13 +1062,16 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
 
     scriptAbortRef.current = false;
     lastScriptCursorRef.current = null;
+    isScriptRunningRef.current = true;
     setIsScriptRunning(true);
     setScriptStatusText('🧭 正在啟動遊戲畫面串流與輸入引擎...');
+    let openedFallbackStream = false;
+    const bgMode = isBgInputMode(scriptInputMode);
 
     try {
-      const bgMode = isBgInputMode(scriptInputMode);
       const bgProbe = bgMode ? await getNavFrame() : null;
       if (!bgProbe) {
+        openedFallbackStream = !streamRef.current;
         await startLiveScanWithMode(target === 'cabin' ? 'cabin' : 'dex');
         if (loopTimerRef.current) {
           window.clearInterval(loopTimerRef.current);
@@ -1140,7 +1143,28 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
       setScriptStatusText(msg);
       onToast(msg);
     } finally {
+      isScriptRunningRef.current = false;
       setIsScriptRunning(false);
+      if (!bgMode) {
+        api.toggleMini?.(false);
+      }
+      if (openedFallbackStream && streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+        if (videoRef.current) {
+          try { videoRef.current.pause(); } catch {}
+          videoRef.current.srcObject = null;
+        }
+        setIsStreaming(false);
+      }
+      window.overlayAPI?.releaseBgCapture?.().catch(() => {});
+      onStatusChange?.({
+        running: Boolean(streamRef.current),
+        mode: modeRef.current,
+        scannedCount: scanLogs.length,
+        lastText: '',
+        alertText: '',
+      });
     }
   };
 
@@ -1151,18 +1175,26 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
       onToast('腳本自動點擊僅支援桌面版（請由 藍原小助手.exe 開啟）');
       return;
     }
-    if (isScriptRunning) {
+    if (isScriptRunningRef.current) {
       scriptAbortRef.current = true;
-      setIsScriptRunning(false);
-      setScriptStatusText('已停止腳本連掃');
+      setScriptStatusText('🛑 正在停止腳本連掃...');
       return;
     }
 
     const initialMode: LiveScanMode = targetMode === 'cabin' ? 'cabin' : 'dex';
     scriptAbortRef.current = false;
     lastScriptCursorRef.current = null;
+    isScriptRunningRef.current = true;
     setIsScriptRunning(true);
     setScriptStatusText('🤖 正在連接遊戲畫面與預熱輸入引擎...');
+    // 立即通知主框架暫停背景自動監看，避免連掃與背景監看同時點擊同一顆鎖頭（鎖了又解！）
+    onStatusChange?.({
+      running: true,
+      mode: initialMode,
+      scannedCount: scanLogs.length,
+      lastText: '🤖 正在啟動自動連掃...',
+      alertText: '',
+    });
     let completedNormally = false;
 
     try {
@@ -1730,8 +1762,27 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
           let scannedInBox = 0;
           let skippedLockedInBox = 0;
 
-          // 預抓本箱畫面一次判斷 30 格佔用與已鎖狀態（免每格重抓，大幅提速！）
+          // 預抓本箱畫面並立即同步預算出 30 格佔用／已鎖／閃光狀態（避免後續 getNavFrame 共用 clientCropCanvas 覆蓋 boxFrame！）
           const boxFrame = await getNavFrame();
+          const preSlots: { occupied: boolean; locked: boolean; sparkle: boolean }[][] = [];
+          if (boxFrame) {
+            for (let rr = 0; rr < rows; rr++) {
+              const rowArr: { occupied: boolean; locked: boolean; sparkle: boolean }[] = [];
+              for (let cc = 0; cc < cols; cc++) {
+                const prx = cols > 1 ? x1 + ((x2 - x1) * cc) / (cols - 1) : (x1 + x2) / 2;
+                const pry = rows > 1 ? y1 + ((y2 - y1) * rr) / (rows - 1) : (y1 + y2) / 2;
+                const occ = isCabinSlotOccupied(boxFrame.el, boxFrame.w, boxFrame.h, prx, pry, canvases.pillCanvas);
+                const lck = occ
+                  ? isCabinSlotLockedOnGrid(boxFrame.el, boxFrame.w, boxFrame.h, prx, pry, canvases.pillCanvas)
+                  : false;
+                const spk = occ
+                  ? detectCabinSlotShinySparkle(boxFrame.el, boxFrame.w, boxFrame.h, prx, pry, canvases.pillCanvas)
+                  : false;
+                rowArr.push({ occupied: occ, locked: lck, sparkle: spk });
+              }
+              preSlots.push(rowArr);
+            }
+          }
 
           for (let r = 0; r < rows; r++) {
             for (let c = 0; c < cols; c++) {
@@ -1741,47 +1792,18 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
               const rx = cols > 1 ? x1 + ((x2 - x1) * c) / (cols - 1) : (x1 + x2) / 2;
               const ry = rows > 1 ? y1 + ((y2 - y1) * r) / (rows - 1) : (y1 + y2) / 2;
 
-              // 1. 實機校準空格偵測：無深色戰力條直接跳過，零浪費點擊！
-              const framePre = boxFrame || (await getNavFrame());
-              if (
-                framePre &&
-                !isCabinSlotOccupied(
-                  framePre.el,
-                  framePre.w,
-                  framePre.h,
-                  rx,
-                  ry,
-                  canvases.pillCanvas
-                )
-              ) {
-                continue;
-              }
-
-              // 2. 智慧格位跳過 + 預先從未選中網格偵測四角閃光星芒 (✦)
+              // 1. 實機校準空格偵測與智慧跳過（使用預計算快照，免受後續畫布覆寫）
+              const snap = preSlots[r]?.[c];
               let slotHasSparkle = false;
-              if (framePre) {
-                const slotLockedOnGrid = isCabinSlotLockedOnGrid(
-                  framePre.el,
-                  framePre.w,
-                  framePre.h,
-                  rx,
-                  ry,
-                  canvases.pillCanvas
-                );
-                slotHasSparkle = detectCabinSlotShinySparkle(
-                  framePre.el,
-                  framePre.w,
-                  framePre.h,
-                  rx,
-                  ry,
-                  canvases.pillCanvas
-                );
-                if (!effectiveUnlockActive && skipLockedCabinSlots && slotLockedOnGrid) {
+              if (snap) {
+                if (!snap.occupied) continue;
+                slotHasSparkle = snap.sparkle;
+                if (!effectiveUnlockActive && skipLockedCabinSlots && snap.locked) {
                   skippedLockedInBox++;
                   totalSkippedLocked++;
                   continue;
                 }
-                if (unlockOnlyMode && !slotLockedOnGrid) {
+                if (unlockOnlyMode && !snap.locked) {
                   skippedLockedInBox++;
                   totalSkippedLocked++;
                   continue;
@@ -1876,7 +1898,6 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
                     mergedCustomRareNames
                   );
                   const isSpeciesRare = Boolean(customRareHit);
-                  const isRareHit = Boolean(isSpeciesRare || isShinyHit);
                   const rareLabel =
                     (isShinyHit ? res.shinyReason || '閃光／異色／星彩' : '') ||
                     customRareHit?.reason ||
@@ -1902,48 +1923,97 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
                     .filter(Boolean)
                     .join(' + ');
                   let finalRes = res;
+                  let justLockedThisSlot = false;
                   const lockRoi = cabinPresetRef.current.lockRoi || DEFAULT_CABIN_PRESET.lockRoi;
                   const lockRx = lockRoi.x + lockRoi.w / 2;
                   const lockRy = lockRoi.y + lockRoi.h / 2;
 
-                  // 4a. 掃到未鎖 S~SSS 極品或稀有種（含孵蛋稀有種／特殊種／完全體／金詞條）→ 安全確認未鎖後自動點擊鎖頭並驗證變金鎖！
-                  if (shouldAutoLock) {
-                    const alreadyGold = detectCabinLockGold(
+                  /**
+                   * 防雙擊開關安全協議（鎖頭是 Toggle 按鈕，誤點第二下會把剛鎖好的解開！）：
+                   * 1. 先記錄點擊前鎖頭 ROI 指紋
+                   * 2. 點一次後輪詢最多 1.15 秒（每 290ms 檢查一次右側金鎖 OR 左側格位金鎖）
+                   * 3. 只要確認狀態已變，或鎖頭區域外觀已明顯改變（diff >= 5.0），立刻停止絕不補點第二下！
+                   * 4. 僅在等滿 1.15 秒後完全無任何像素變化（確認第一下真漏點）才容許補點最多 1 次。
+                   */
+                  const toggleCabinLockSafely = async (targetLocked: boolean): Promise<boolean> => {
+                    if (!api.inputClickPct) return false;
+                    const beforeLockSig = computeRoiSignature(
                       cabinFrame.el,
                       cabinFrame.w,
                       cabinFrame.h,
                       lockRoi,
-                      canvases.pillCanvas
+                      canvases.sigCanvas
                     );
-                    if (!alreadyGold) {
-                      let verifiedLocked = false;
-                      for (let attempt = 0; attempt < 3; attempt++) {
-                        if (scriptAbortRef.current) break;
-                        const lClick = await api.inputClickPct({ rx: lockRx, ry: lockRy });
-                        if (
-                          lClick.ok &&
-                          typeof lClick.x === 'number' &&
-                          typeof lClick.y === 'number'
-                        ) {
-                          lastScriptCursorRef.current = { x: lClick.x, y: lClick.y };
-                        }
-                        if (await sleepCheckAbort(520)) break;
-                        const fChk = await getNavFrame();
-                        if (
-                          fChk &&
-                          detectCabinLockGold(
-                            fChk.el,
-                            fChk.w,
-                            fChk.h,
-                            lockRoi,
-                            canvases.pillCanvas
-                          )
-                        ) {
-                          verifiedLocked = true;
-                          break;
-                        }
+                    let maxVisualDiff = 0;
+                    for (let attempt = 0; attempt < 2; attempt++) {
+                      if (scriptAbortRef.current) return false;
+                      const clickOut = await api.inputClickPct({ rx: lockRx, ry: lockRy });
+                      if (
+                        clickOut.ok &&
+                        typeof clickOut.x === 'number' &&
+                        typeof clickOut.y === 'number'
+                      ) {
+                        lastScriptCursorRef.current = { x: clickOut.x, y: clickOut.y };
                       }
+                      for (let poll = 0; poll < 4; poll++) {
+                        if (await sleepCheckAbort(290)) return false;
+                        const fChk = await getNavFrame();
+                        if (!fChk) continue;
+                        const goldNow = detectCabinLockGold(
+                          fChk.el,
+                          fChk.w,
+                          fChk.h,
+                          lockRoi,
+                          canvases.pillCanvas
+                        );
+                        const gridNow = isCabinSlotLockedOnGrid(
+                          fChk.el,
+                          fChk.w,
+                          fChk.h,
+                          rx,
+                          ry,
+                          canvases.pillCanvas
+                        );
+                        const matched = targetLocked ? goldNow || gridNow : !goldNow && !gridNow;
+                        if (matched) return true;
+                        const curLockSig = computeRoiSignature(
+                          fChk.el,
+                          fChk.w,
+                          fChk.h,
+                          lockRoi,
+                          canvases.sigCanvas
+                        );
+                        const diff = diffSignatures(beforeLockSig, curLockSig);
+                        if (diff > maxVisualDiff) maxVisualDiff = diff;
+                      }
+                      // 鎖頭像素已明顯變化代表第一下已生效，絕不補點第二下避免反切！
+                      if (maxVisualDiff >= 5.0) return true;
+                    }
+                    return false;
+                  };
+
+                  // 4a. 掃到未鎖目標（S~SSS / 稀有種 / 閃光星彩）→ 安全確認未鎖後只點一下並輪詢驗證！
+                  if (shouldAutoLock) {
+                    const alreadyGold =
+                      detectCabinLockGold(
+                        cabinFrame.el,
+                        cabinFrame.w,
+                        cabinFrame.h,
+                        lockRoi,
+                        canvases.pillCanvas
+                      ) ||
+                      isCabinSlotLockedOnGrid(
+                        cabinFrame.el,
+                        cabinFrame.w,
+                        cabinFrame.h,
+                        rx,
+                        ry,
+                        canvases.pillCanvas
+                      );
+                    if (!alreadyGold) {
+                      const verifiedLocked = await toggleCabinLockSafely(true);
                       if (verifiedLocked) {
+                        justLockedThisSlot = true;
                         totalAutoLocked++;
                         finalRes = { ...res, isLocked: true };
                         onToast(
@@ -1955,12 +2025,12 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
                     }
                   }
 
-                  // 4b. 🔓 自動解鎖邏輯：
+                  // 4b. 🔓 自動解鎖邏輯（剛於 4a 上鎖的格位絕不進解鎖分支！）：
                   //    - 最優先保護：閃光／異色／星彩（只要開啟保留或保護盾，絕不解鎖！）
                   //    - 規則 A：「不練／不想要鎖定名單」中的普通奇波（且開啟 autoUnlockIgnored）→ 直接自動解鎖！
                   //    - 規則 B：進階通用解鎖規則（受 S~SSS / 稀有種 / 皇冠保護盾保護）
                   let unlockNote = '';
-                  if (effectiveUnlockActive && finalRes.isLocked) {
+                  if (!justLockedThisSlot && effectiveUnlockActive && finalRes.isLocked) {
                     const blockedByShiny =
                       isShinyHit && (keepShinyVariant || protectShinyFromUnlock);
                     if (!blockedByShiny) {
@@ -1972,7 +2042,7 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
                         unlockReason = '不練／不鎖名單（非閃光星彩）';
                       } else if (autoUnlockEnabled) {
                         const blockedByGem = protectGemFromUnlock && hits.length > 0;
-                        const blockedByRare = protectRareFromUnlock && isRareHit;
+                        const blockedByRare = protectRareFromUnlock && isSpeciesRare;
                         const blockedByCrown = protectCrownFromUnlock && finalRes.hasCrown;
                         if (!blockedByGem && !blockedByRare && !blockedByCrown) {
                           const inUnlockList = matchesTargetList(parsedUnlockTargets);
@@ -2010,41 +2080,24 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
                       }
 
                       if (shouldUnlock) {
-                        const stillGold = detectCabinLockGold(
-                          cabinFrame.el,
-                          cabinFrame.w,
-                          cabinFrame.h,
-                          lockRoi,
-                          canvases.pillCanvas
-                        );
+                        const stillGold =
+                          detectCabinLockGold(
+                            cabinFrame.el,
+                            cabinFrame.w,
+                            cabinFrame.h,
+                            lockRoi,
+                            canvases.pillCanvas
+                          ) ||
+                          isCabinSlotLockedOnGrid(
+                            cabinFrame.el,
+                            cabinFrame.w,
+                            cabinFrame.h,
+                            rx,
+                            ry,
+                            canvases.pillCanvas
+                          );
                         if (stillGold) {
-                          let verifiedUnlocked = false;
-                          for (let attempt = 0; attempt < 3; attempt++) {
-                            if (scriptAbortRef.current) break;
-                            const uClick = await api.inputClickPct({ rx: lockRx, ry: lockRy });
-                            if (
-                              uClick.ok &&
-                              typeof uClick.x === 'number' &&
-                              typeof uClick.y === 'number'
-                            ) {
-                              lastScriptCursorRef.current = { x: uClick.x, y: uClick.y };
-                            }
-                            if (await sleepCheckAbort(520)) break;
-                            const fChk = await getNavFrame();
-                            if (
-                              fChk &&
-                              !detectCabinLockGold(
-                                fChk.el,
-                                fChk.w,
-                                fChk.h,
-                                lockRoi,
-                                canvases.pillCanvas
-                              )
-                            ) {
-                              verifiedUnlocked = true;
-                              break;
-                            }
-                          }
+                          const verifiedUnlocked = await toggleCabinLockSafely(false);
                           if (verifiedUnlocked) {
                             totalAutoUnlocked++;
                             finalRes = { ...finalRes, isLocked: false };
@@ -2168,8 +2221,19 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
       setScriptStatusText(msg);
       onToast(msg);
     } finally {
+      isScriptRunningRef.current = false;
       setIsScriptRunning(false);
+      if (!isBgInputMode(scriptInputMode)) {
+        api.toggleMini?.(false);
+      }
       window.overlayAPI?.releaseBgCapture?.().catch(() => {});
+      onStatusChange?.({
+        running: Boolean(streamRef.current),
+        mode: modeRef.current,
+        scannedCount: scanLogs.length,
+        lastText: '',
+        alertText: '',
+      });
       if (completedNormally && !scriptAbortRef.current) {
         setScriptStatusText('✅ 腳本連掃已全部完成！');
         onToast('✅ 腳本連掃已完成！');
@@ -2274,12 +2338,14 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
       status(msg);
       onToast(msg);
     } finally {
+      isScriptRunningRef.current = false;
       setIsScriptRunning(false);
+      window.overlayAPI?.releaseBgCapture?.().catch(() => {});
       if (!isBgInputMode(scriptInputMode)) {
         api.toggleMini?.(false);
       }
       onStatusChange?.({
-        running: isStreaming,
+        running: Boolean(streamRef.current),
         mode: scanMode,
         scannedCount: scanLogs.length,
         lastText: '整本圖志掃描已結束',
@@ -2511,8 +2577,7 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
                 className="btn btn-danger"
                 onClick={() => {
                   scriptAbortRef.current = true;
-                  setIsScriptRunning(false);
-                  setScriptStatusText('🛑 已手動停止腳本');
+                  setScriptStatusText('🛑 正在停止腳本...');
                 }}
               >
                 <Square size={13} /> 立即停止腳本 (F10)

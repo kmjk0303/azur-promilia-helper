@@ -29,11 +29,11 @@ export const STAMINA_TOP_RIGHT_ROI: RoiBox = { x: 0.54, y: 0.008, w: 0.42, h: 0.
 /** 從 OCR 原文嚴格解析體力分數（例：145/300、360 / 300、0/240） */
 export function parseStaminaText(raw: string): { current: number; max: number } | null {
   if (!raw) return null;
-  // 清理常見數字 OCR 誤差（全形斜線、豎線、字母 O/l、千分位逗號）
+  // 清理常見數字 OCR 誤差（先修 O/o→0 再修全形斜線與豎線，避免 145|3OO 無法匹配）
   const normalized = raw
+    .replace(/[Oo]/g, '0')
     .replace(/[／\\]/g, '/')
     .replace(/(\d)\s*[|｜lI]\s*(\d{3})\b/g, '$1/$2')
-    .replace(/[Oo]/g, '0')
     .replace(/,/g, '')
     .replace(/\s*\/\s*/g, '/');
 
@@ -63,9 +63,9 @@ async function ocrCanvasForStamina(canvas: HTMLCanvasElement): Promise<string> {
   const api = window.overlayAPI;
   if (!api?.winOcrRecognize) return '';
   const dataUrl = canvas.toDataURL('image/png');
-  // 優先英文數字核心（對斜線與數字 0-9 最精準）
+  // 優先英文數字核心（對斜線與數字 0-9 最精準）；須確認真的解析出合法體力上限才提前返回
   const enRes = await api.winOcrRecognize({ dataUrl, lang: 'en', withBoxes: false });
-  if (enRes.ok && enRes.text && /\d\s*[/／|]\s*\d{3}/.test(enRes.text)) {
+  if (enRes.ok && enRes.text && parseStaminaText(enRes.text)) {
     return enRes.text;
   }
   const zhRes = await api.winOcrRecognize({ dataUrl, lang: 'zh-Hant', withBoxes: false });

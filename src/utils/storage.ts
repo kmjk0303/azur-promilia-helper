@@ -210,44 +210,54 @@ export function mergeImportedJson(
       return { ok: false, error: 'JSON 格式無效，必須為物件或陣列' };
     }
 
-    // 允許只匯入奇波陣列
+    const kiboKeyOf = (k: Partial<KiboEntry>) => {
+      const n = normalizeDexNo(k.dexNo);
+      return n !== 'NO.---' ? `no:${n}` : `name:${String(k.name || '').trim()}`;
+    };
+    const sanitizeKibo = (raw: Partial<KiboEntry>, fallbackId?: string): KiboEntry => ({
+      id: raw.id || fallbackId || `kibo-imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      dexNo: raw.dexNo ? normalizeDexNo(raw.dexNo) : 'NO.---',
+      name: String(raw.name || '未命名奇波'),
+      aliases: Array.isArray(raw.aliases) ? raw.aliases : [],
+      family: raw.family || '',
+      elements: Array.isArray(raw.elements) && raw.elements.length ? raw.elements : ['通用'],
+      region: raw.region || '',
+      tier: raw.tier || 'T1',
+      combatRole: raw.combatRole || '',
+      mountType: raw.mountType || '無',
+      homesteadJobs: Array.isArray(raw.homesteadJobs) ? raw.homesteadJobs : [],
+      traits: Array.isArray(raw.traits) ? raw.traits : [],
+      capturedCount: Math.max(0, Number(raw.capturedCount) || 0),
+      targetCount: Math.max(1, Number(raw.targetCount) || 5),
+      imageDataUrl: raw.imageDataUrl,
+      habitatDetails: raw.habitatDetails,
+      habitatImageDataUrl: raw.habitatImageDataUrl,
+      notes: raw.notes || '',
+    });
+
+    // 允許只匯入奇波陣列（嚴格依圖鑑編號 ID 歸併，避免同名變體如 NO.12 / NO.12A 互相覆蓋）
     if (Array.isArray(imported)) {
       const incomingKibos = imported.filter((x) => x && typeof x === 'object' && 'name' in x);
       if (!incomingKibos.length) {
         return { ok: false, error: '陣列內找不到含 name 欄位的奇波資料' };
       }
-      const map = new Map(current.kibos.map((k) => [k.name, k]));
+      const map = new Map(current.kibos.map((k) => [kiboKeyOf(k), k]));
       let added = 0;
       let updated = 0;
       for (const raw of incomingKibos) {
-        const existing = map.get(raw.name);
+        const key = kiboKeyOf(raw);
+        const existing = map.get(key);
         if (existing) {
-          map.set(raw.name, { ...existing, ...raw, id: existing.id });
+          map.set(key, sanitizeKibo({ ...existing, ...raw, id: existing.id }, existing.id));
           updated++;
         } else {
-          map.set(raw.name, {
-            id: raw.id || `kibo-imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            dexNo: raw.dexNo || 'NO.???',
-            name: String(raw.name),
-            aliases: Array.isArray(raw.aliases) ? raw.aliases : [],
-            family: raw.family || '普生類',
-            elements: Array.isArray(raw.elements) && raw.elements.length ? raw.elements : ['通用'],
-            region: raw.region || '星原荒野',
-            tier: raw.tier || 'T1',
-            combatRole: raw.combatRole || '自訂奇波',
-            mountType: raw.mountType || '無',
-            homesteadJobs: Array.isArray(raw.homesteadJobs) ? raw.homesteadJobs : [],
-            traits: Array.isArray(raw.traits) ? raw.traits : [],
-            capturedCount: Number(raw.capturedCount) || 0,
-            targetCount: Number(raw.targetCount) || 5,
-            notes: raw.notes || '',
-          });
+          map.set(key, sanitizeKibo(raw));
           added++;
         }
       }
       return {
         ok: true,
-        data: { ...current, kibos: Array.from(map.values()), updatedAt: Date.now() },
+        data: { ...current, kibos: dedupeKiboList(Array.from(map.values())), updatedAt: Date.now() },
         summary: `已匯入奇波清單：新增 ${added} 隻、更新 ${updated} 隻`,
       };
     }
@@ -262,24 +272,31 @@ export function mergeImportedJson(
       };
     }
 
-    // merge mode
-    const kiboMap = new Map(current.kibos.map((k) => [k.name, k]));
+    // merge mode（以 dexNo 作為奇波主鍵並補齊陣列欄位預設值）
+    const kiboMap = new Map(current.kibos.map((k) => [kiboKeyOf(k), k]));
     let kAdded = 0;
     let kUpdated = 0;
     if (Array.isArray(obj.kibos)) {
       for (const k of obj.kibos) {
         if (!k?.name) continue;
-        if (kiboMap.has(k.name)) {
-          const prev = kiboMap.get(k.name)!;
-          kiboMap.set(k.name, {
-            ...prev,
-            ...k,
-            id: prev.id,
-            capturedCount: Math.max(prev.capturedCount, Number(k.capturedCount) || 0),
-          });
+        const key = kiboKeyOf(k);
+        if (kiboMap.has(key)) {
+          const prev = kiboMap.get(key)!;
+          kiboMap.set(
+            key,
+            sanitizeKibo(
+              {
+                ...prev,
+                ...k,
+                id: prev.id,
+                capturedCount: Math.max(prev.capturedCount, Number(k.capturedCount) || 0),
+              },
+              prev.id
+            )
+          );
           kUpdated++;
         } else {
-          kiboMap.set(k.name, k);
+          kiboMap.set(key, sanitizeKibo(k));
           kAdded++;
         }
       }
@@ -296,51 +313,64 @@ export function mergeImportedJson(
           charMap.set(c.name, { ...prev, ...c, id: prev.id });
           cUpdated++;
         } else {
-          charMap.set(c.name, c);
+          charMap.set(c.name, {
+            id: c.id || `char-imp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: String(c.name),
+            aliases: Array.isArray(c.aliases) ? c.aliases : [],
+            rarity: c.rarity === 4 ? 4 : 5,
+            elements: Array.isArray(c.elements) && c.elements.length ? c.elements : ['通用'],
+            role: c.role || '主C',
+            weapon: c.weapon || '',
+            tier: c.tier || 'T1',
+            sigilType: c.sigilType || '',
+            owned: typeof c.owned === 'boolean' ? c.owned : true,
+            currentLevel: Number(c.currentLevel) || 1,
+            targetLevel: Number(c.targetLevel) || 70,
+            skillLevel: Number(c.skillLevel) || 1,
+            targetSkillLevel: Number(c.targetSkillLevel) || 6,
+            ascension: Number(c.ascension) || 0,
+            targetAscension: Number(c.targetAscension) || 4,
+            notes: c.notes || '',
+          });
           cAdded++;
         }
       }
     }
 
+    const mergeById = <T extends { id: string }>(base: T[], inc?: T[]) =>
+      Array.isArray(inc)
+        ? [...base, ...inc.filter((item) => item && item.id && !base.some((ex) => ex.id === item.id))]
+        : base;
+
     const merged: AppData = {
       ...current,
-      kibos: Array.from(kiboMap.values()),
+      kibos: dedupeKiboList(Array.from(kiboMap.values())),
       cabinSpecimens: Array.isArray(obj.cabinSpecimens)
-        ? [
-            ...current.cabinSpecimens,
-            ...obj.cabinSpecimens.filter(
-              (inc) => !current.cabinSpecimens.some((ex) => ex.id === inc.id)
-            ),
-          ]
+        ? dedupeCabinSpecimens([...current.cabinSpecimens, ...obj.cabinSpecimens])
         : current.cabinSpecimens,
-      habitatMaps: Array.isArray(obj.habitatMaps)
-        ? [
-            ...current.habitatMaps,
-            ...obj.habitatMaps.filter(
-              (inc) => !current.habitatMaps.some((ex) => ex.id === inc.id)
-            ),
-          ]
-        : current.habitatMaps,
-      habitatPins: Array.isArray(obj.habitatPins)
-        ? [
-            ...current.habitatPins,
-            ...obj.habitatPins.filter(
-              (inc) => !current.habitatPins.some((ex) => ex.id === inc.id)
-            ),
-          ]
-        : current.habitatPins,
+      habitatMaps: mergeById(current.habitatMaps, obj.habitatMaps),
+      habitatPins: mergeById(current.habitatPins, obj.habitatPins),
+      hatchTasks: mergeById(current.hatchTasks, obj.hatchTasks),
       characters: Array.from(charMap.values()),
       materials: obj.materials ? { ...current.materials, ...obj.materials } : current.materials,
+      stamina: obj.stamina ? { ...current.stamina, ...obj.stamina } : current.stamina,
       gacha: obj.gacha
         ? {
             ...current.gacha,
             ...obj.gacha,
             pity: { ...current.gacha.pity, ...(obj.gacha.pity || {}) },
-            records: Array.isArray(obj.gacha.records) ? obj.gacha.records : current.gacha.records,
+            records: mergeById(current.gacha.records, obj.gacha.records),
           }
         : current.gacha,
-      todos: Array.isArray(obj.todos) ? obj.todos : current.todos,
-      teams: Array.isArray(obj.teams) ? obj.teams : current.teams,
+      todos: mergeById(current.todos, obj.todos),
+      teams: mergeById(current.teams, obj.teams),
+      damageBuilds:
+        Array.isArray(obj.damageBuilds) && obj.damageBuilds.length === 2
+          ? [
+              { ...current.damageBuilds[0], ...obj.damageBuilds[0] },
+              { ...current.damageBuilds[1], ...obj.damageBuilds[1] },
+            ]
+          : current.damageBuilds,
       updatedAt: Date.now(),
     };
 

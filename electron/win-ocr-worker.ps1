@@ -14,7 +14,9 @@ $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-O
 
 function Await-WinRT($WinRtTask, $ResultType) {
   $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask))
-  $netTask.Wait(-1) | Out-Null
+  if (-not $netTask.Wait(6000)) {
+    throw "WinRT OCR task timed out"
+  }
   $netTask.Result
 }
 
@@ -162,6 +164,7 @@ while ($true) {
     [Console]::Out.WriteLine(($resp | ConvertTo-Json -Depth 4 -Compress))
     [Console]::Out.Flush()
   } catch {
+    if ($reqId -eq 0 -and $line -match '"id"\s*:\s*(\d+)') { $reqId = [int]$Matches[1] }
     $errResp = @{
       id = $reqId
       ok = $false

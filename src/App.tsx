@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Database,
@@ -40,7 +40,6 @@ import {
   areKiboNamesSimilar,
   FastCabinScanResult,
   FastDexScanResult,
-  isPlaceholderKiboName,
   normalizeDexNo,
 } from './utils/fastDexScanner';
 
@@ -272,13 +271,23 @@ export default function App() {
     onToast: showToast,
   });
 
+  // 統一集中管理 WDA_EXCLUDEFROMCAPTURE：避免連掃結束或手動停止時誤關背景監看的防遮擋設定
+  useEffect(() => {
+    const shouldHideFromCapture =
+      liveScanStatus.running || (watcher.state.running && watcher.config.excludeSelfFromCapture);
+    window.overlayAPI?.setCaptureInvisible?.(shouldHideFromCapture);
+  }, [liveScanStatus.running, watcher.state.running, watcher.config.excludeSelfFromCapture]);
+
   // 載入本機持久資料並同步地圖覆蓋層視窗的變更
+  const skipNextSaveRef = useRef(false);
   useEffect(() => {
     loadAppData().then((d) => {
+      skipNextSaveRef.current = true;
       setData(d);
       setLoaded(true);
     });
     const offSync = window.overlayAPI?.onDataSynced?.((incoming) => {
+      skipNextSaveRef.current = true;
       setData(mergeWithDefaults(incoming));
     });
     return () => offSync?.();
@@ -298,6 +307,10 @@ export default function App() {
   // 自動儲存（debounce 1000ms，關閉視窗前立即沖刷，避免連掃過程密集寫檔）
   useEffect(() => {
     if (!loaded) return;
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
     dirtySaveRef.current = true;
     const t = window.setTimeout(() => {
       dirtySaveRef.current = false;
@@ -414,6 +427,10 @@ export default function App() {
     const next = !overlayState.isMiniMode;
     setOverlayState((s) => ({ ...s, isMiniMode: next }));
     window.overlayAPI?.toggleMini(next);
+    // 離開穿透中的迷你 HUD 時主動恢復穿透，避免元件卸載吃掉 onMouseLeave 導致視窗卡住滑鼠！
+    if (overlayState.isClickThrough) {
+      window.overlayAPI?.setIgnoreMouseTemp(true);
+    }
   };
 
   const triggerQuickCapture = async () => {
@@ -910,6 +927,7 @@ export default function App() {
                 }
               >
                 <OcrCaptureTab
+                  isActive={tab === 'ocr'}
                   data={data}
                   incomingImage={incomingCapture}
                   autoStartLiveRequest={autoStartLiveReq}
