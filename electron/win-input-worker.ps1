@@ -121,6 +121,14 @@ public static class Win32Input {
   public static extern bool IsWindow(IntPtr hWnd);
 
   [DllImport("user32.dll")]
+  public static extern IntPtr WindowFromPoint(POINT Point);
+
+  [DllImport("user32.dll")]
+  public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+  public const uint GA_ROOT = 2;
+
+  [DllImport("user32.dll")]
   public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
 
   public const uint PW_CLIENTONLY        = 0x00000001;
@@ -150,6 +158,7 @@ public static class Win32Input {
   public const uint WM_LBUTTONDOWN   = 0x0201;
   public const uint WM_LBUTTONUP     = 0x0202;
   public const uint WM_MOUSEWHEEL    = 0x020A;
+  public const uint WM_CAPTURECHANGED = 0x0215;
 
   private static void DispatchMsg(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, bool useSend) {
     if (hWnd == IntPtr.Zero) return;
@@ -440,20 +449,21 @@ public static class Win32Input {
       System.Threading.Thread.Sleep(100);
       DispatchMsg(hWnd, WM_MOUSEMOVE, (IntPtr)1, MakeLParam(cx2, cy2), useSend);
       System.Threading.Thread.Sleep(120);
-      // MUST use the SAME dispatch channel (useSend) as WM_LBUTTONDOWN/WM_MOUSEMOVE so WM_LBUTTONUP never jumps ahead of queued WM_MOUSEMOVE!
-      DispatchMsg(hWnd, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(cx2, cy2), useSend);
+      // Release left button synchronously and notify capture end before restoring physical cursor
+      DispatchMsg(hWnd, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(cx2, cy2), true);
+      DispatchMsg(hWnd, WM_CAPTURECHANGED, IntPtr.Zero, IntPtr.Zero, true);
       buttonDown = false;
       System.Threading.Thread.Sleep(60);
-      DispatchMsg(hWnd, WM_MOUSEMOVE, IntPtr.Zero, MakeLParam(cx2, cy2), useSend);
+      DispatchMsg(hWnd, WM_MOUSEMOVE, IntPtr.Zero, MakeLParam(cx2, cy2), true);
       if (moveCursor) {
-        // Keep physical cursor parked at (sx2, sy2) long enough for background Unity (15-30fps) to finish OnEndDrag before restoring cursor
         System.Threading.Thread.Sleep(320);
       } else {
         System.Threading.Thread.Sleep(140);
       }
     } finally {
       if (buttonDown) {
-        DispatchMsg(hWnd, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(cx2, cy2), useSend);
+        DispatchMsg(hWnd, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(cx2, cy2), true);
+        DispatchMsg(hWnd, WM_CAPTURECHANGED, IntPtr.Zero, IntPtr.Zero, true);
         System.Threading.Thread.Sleep(140);
       }
       if (moveCursor) {
@@ -462,12 +472,26 @@ public static class Win32Input {
     }
   }
 
+  private static bool IsPointOnTargetWindow(IntPtr topHwnd, int screenX, int screenY) {
+    if (topHwnd == IntPtr.Zero) return false;
+    POINT pt = new POINT { X = screenX, Y = screenY };
+    IntPtr hit = WindowFromPoint(pt);
+    if (hit == IntPtr.Zero) return false;
+    IntPtr root = GetAncestor(hit, GA_ROOT);
+    return hit == topHwnd || root == topHwnd;
+  }
+
   public static void ScrollSeize(int x, int y, int delta) {
     SetCursorPos(x, y);
     SendMouseAbs(x, y, MOUSEEVENTF_MOVE);
-    System.Threading.Thread.Sleep(40);
-    SendMouseRel(0, 0, MOUSEEVENTF_WHEEL, unchecked((uint)delta));
-    System.Threading.Thread.Sleep(35);
+    System.Threading.Thread.Sleep(55);
+    int notches = Math.Max(1, (int)Math.Round(Math.Abs(delta) / 120.0));
+    int stepDelta = delta >= 0 ? 120 : -120;
+    for (int i = 0; i < notches; i++) {
+      SendMouseRel(0, 0, MOUSEEVENTF_WHEEL, unchecked((uint)stepDelta));
+      if (i + 1 < notches) System.Threading.Thread.Sleep(40);
+    }
+    System.Threading.Thread.Sleep(75);
   }
 
   public static void ScrollMsg(IntPtr topHwnd, IntPtr hWnd, int clientX, int clientY, int screenX, int screenY, int delta, bool useSend, bool moveCursor) {
@@ -476,21 +500,40 @@ public static class Win32Input {
     try {
       if (moveCursor) {
         SetCursorPos(screenX, screenY);
-        System.Threading.Thread.Sleep(15);
+        // Give Unity at least 1-2 frames to register cursor hover over the ScrollRect
+        System.Threading.Thread.Sleep(55);
       }
       IntPtr top = topHwnd != IntPtr.Zero ? topHwnd : hWnd;
-      IntPtr wParam = (IntPtr)((delta & 0xFFFF) << 16);
       IntPtr lParam = MakeLParam(screenX, screenY);
       IntPtr clientLp = MakeLParam(clientX, clientY);
-      SendFakeActivate(top, hWnd, useSend);
-      DispatchMsg(hWnd, WM_SETCURSOR, hWnd, (IntPtr)((int)(WM_MOUSEMOVE << 16) | 1), useSend);
-      DispatchMsg(hWnd, WM_MOUSEMOVE, IntPtr.Zero, clientLp, useSend);
-      System.Threading.Thread.Sleep(15);
-      DispatchMsg(hWnd, WM_MOUSEWHEEL, wParam, lParam, useSend);
-      if (top != hWnd) {
-        DispatchMsg(top, WM_MOUSEWHEEL, wParam, lParam, useSend);
+      int notches = Math.Max(1, (int)Math.Round(Math.Abs(delta) / 120.0));
+      int stepDelta = delta >= 0 ? 120 : -120;
+      // If cursor is directly over the visible game window (not covered by another app),
+      // send genuine OS MOUSEEVENTF_WHEEL notches (scrolls inactive windows on Win10/11 with zero focus steal and 100% Unity reliability).
+      bool useOsWheel = moveCursor && IsPointOnTargetWindow(top, screenX, screenY);
+      if (useOsWheel) {
+        SendMouseAbs(screenX, screenY, MOUSEEVENTF_MOVE);
+        System.Threading.Thread.Sleep(35);
+        for (int i = 0; i < notches; i++) {
+          SendMouseRel(0, 0, MOUSEEVENTF_WHEEL, unchecked((uint)stepDelta));
+          if (i + 1 < notches) System.Threading.Thread.Sleep(42);
+        }
+        System.Threading.Thread.Sleep(110);
+      } else {
+        IntPtr wParam = new IntPtr(unchecked((int)((uint)(stepDelta & 0xFFFF) << 16)));
+        SendFakeActivate(top, hWnd, useSend);
+        DispatchMsg(hWnd, WM_SETCURSOR, hWnd, (IntPtr)((int)(WM_MOUSEMOVE << 16) | 1), useSend);
+        DispatchMsg(hWnd, WM_MOUSEMOVE, IntPtr.Zero, clientLp, useSend);
+        System.Threading.Thread.Sleep(55);
+        for (int i = 0; i < notches; i++) {
+          DispatchMsg(hWnd, WM_MOUSEWHEEL, wParam, lParam, useSend);
+          if (top != hWnd) {
+            DispatchMsg(top, WM_MOUSEWHEEL, wParam, lParam, useSend);
+          }
+          if (i + 1 < notches) System.Threading.Thread.Sleep(42);
+        }
+        System.Threading.Thread.Sleep(110);
       }
-      System.Threading.Thread.Sleep(40);
     } finally {
       if (moveCursor) {
         SetCursorPos(saved.X, saved.Y);

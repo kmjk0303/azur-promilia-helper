@@ -1350,8 +1350,9 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
           let currentDisplayedDexNo = '';
           let emptyRounds = 0;
           let totalProcessed = 0;
-          // 若拖曳出現回拉或未翻動，該次連掃後續輪次自動改用滑鼠滾輪避免反覆回拉
-          let preferWheelForDex = false;
+          // 全程改用純滑鼠滾輪捲動底部卡片（完全不觸發拖曳，從根本消除 Unity ScrollRect 回拉！），首輪自動校準方向
+          let dexWheelSign: -1 | 1 = -1;
+          let dexWheelCalibrated = false;
 
           for (let round = 0; round < scriptRounds; round++) {
           if (scriptAbortRef.current) break;
@@ -1608,37 +1609,61 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
           if (scriptAbortRef.current || round === scriptRounds - 1) break;
           if (await checkUserMovedMouse()) break;
 
-          // 向左平穩翻動下方滑動列，並用「底部卡片編號比對 + 像素指紋」雙重確認沒回拉！
+          // 改用純滑鼠滾輪捲動底部卡片列表（零拖曳、零按住左鍵，徹底根除 Unity ScrollRect 回拉問題！）
+          // 並於第一輪透過底部卡片編號自動驗證滾輪方向（-1 或 +1），確保往較大編號前進！
           const stripRoi = { x: 0.18, y: 0.82, w: 0.62, h: 0.13 };
-          const beforeStripIds = cardsToRun.map((c) => c.dexNo).filter(Boolean) as string[];
-          const beforeLastId = beforeStripIds[beforeStripIds.length - 1] || '';
-          const beforeFirstId = beforeStripIds[0] || '';
-          const fBeforeDrag = await getNavFrame();
-          const sigBeforeDrag = fBeforeDrag
+          const dexNoToOrder = (no?: string): number => {
+            if (!no) return -1;
+            const m = no.toUpperCase().match(/(\d{1,3})([A-F]?)/);
+            if (!m) return -1;
+            const base = parseInt(m[1], 10);
+            const suf = m[2] ? (m[2].charCodeAt(0) - 64) * 0.05 : 0;
+            return base + suf;
+          };
+          const measureStrip = (cards: { dexNo?: string }[]) => {
+            const vals = cards.map((c) => dexNoToOrder(c.dexNo)).filter((v) => v > 0);
+            if (vals.length === 0) return { count: 0, min: -1, max: -1 };
+            return { count: vals.length, min: Math.min(...vals), max: Math.max(...vals) };
+          };
+
+          const beforeRange = measureStrip(cardsToRun);
+          const fBeforeWheel = await getNavFrame();
+          const sigBeforeWheel = fBeforeWheel
             ? computeRoiSignature(
-                fBeforeDrag.el,
-                fBeforeDrag.w,
-                fBeforeDrag.h,
+                fBeforeWheel.el,
+                fBeforeWheel.w,
+                fBeforeWheel.h,
                 stripRoi,
                 canvases.sigCanvas
               )
             : null;
 
-          const didStripAdvance = async (): Promise<boolean> => {
-            const fNow = await getNavFrame();
-            if (!fNow) return false;
-            const afterCards = await engine.readBottomStripCards(fNow.el, fNow.w, fNow.h, canvases);
-            const afterIds = afterCards.map((c) => c.dexNo).filter(Boolean) as string[];
-            if (beforeStripIds.length >= 2 && afterIds.length >= 2) {
-              const afterFirstId = afterIds[0] || '';
-              const afterLastId = afterIds[afterIds.length - 1] || '';
-              // 若拖曳後首尾編號完全相同，代表被遊戲 ScrollRect 回拉了！
-              if (afterFirstId === beforeFirstId && afterLastId === beforeLastId) {
-                return false;
-              }
-              return true;
+          const sendWheelAndCheck = async (notches: number, sign: -1 | 1) => {
+            if (!api.inputWheelPct) return { movedForward: false, movedAny: false };
+            const wRes = await api.inputWheelPct({
+              rx: 0.5,
+              ry: cardY,
+              delta: sign * notches * 120,
+            });
+            if (wRes.ok && typeof wRes.x === 'number' && typeof wRes.y === 'number') {
+              lastScriptCursorRef.current = { x: wRes.x, y: wRes.y };
             }
-            if (sigBeforeDrag) {
+            if (await sleepCheckAbort(580)) return { movedForward: false, movedAny: false };
+
+            const fNow = await getNavFrame();
+            if (!fNow) return { movedForward: false, movedAny: false };
+            const afterCards = await engine.readBottomStripCards(fNow.el, fNow.w, fNow.h, canvases);
+            const afterRange = measureStrip(afterCards);
+            if (beforeRange.count >= 2 && afterRange.count >= 2) {
+              if (afterRange.max > beforeRange.max + 0.01 || afterRange.min > beforeRange.min + 0.01) {
+                return { movedForward: true, movedAny: true };
+              }
+              if (afterRange.max < beforeRange.max - 0.01 || afterRange.min < beforeRange.min - 0.01) {
+                return { movedForward: false, movedAny: true };
+              }
+              return { movedForward: false, movedAny: false };
+            }
+            if (sigBeforeWheel) {
               const sigAfter = computeRoiSignature(
                 fNow.el,
                 fNow.w,
@@ -1646,62 +1671,38 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
                 stripRoi,
                 canvases.sigCanvas
               );
-              return diffSignatures(sigBeforeDrag, sigAfter) >= 5.5;
+              const diff = diffSignatures(sigBeforeWheel, sigAfter);
+              return { movedForward: diff >= 5.0, movedAny: diff >= 5.0 };
             }
-            return true;
+            return { movedForward: true, movedAny: true };
           };
 
-          const scrollStripByWheel = async () => {
-            if (!api.inputWheelPct) return;
-            for (let wStep = 0; wStep < 4; wStep++) {
-              if (scriptAbortRef.current) break;
-              const wRes = await api.inputWheelPct({ rx: 0.5, ry: cardY, delta: -360 });
-              if (wRes.ok && typeof wRes.x === 'number' && typeof wRes.y === 'number') {
-                lastScriptCursorRef.current = { x: wRes.x, y: wRes.y };
-              }
-              await sleepCheckAbort(220);
-            }
-            await sleepCheckAbort(650);
-          };
+          setScriptStatusText(`🤖 使用滑鼠滾輪往後捲動底部圖志列表（準備第 ${round + 2} 輪）...`);
+          let wheelCheck = await sendWheelAndCheck(5, dexWheelSign);
 
-          let advanced = false;
-          if (!preferWheelForDex) {
-            // 改用更克制且等速減速的 32 步短拖曳（0.68 → 0.34），搭配 worker 端 240ms 靜止停頓徹底消除回拉！
-            const dragStartX = 0.68;
-            const dragEndX = 0.34;
-            setScriptStatusText(`🤖 正在平穩滑動下方圖志列表（準備第 ${round + 2} 輪）...`);
-            const dragRes = await api.inputDragPct({
-              rx1: dragStartX,
-              ry1: cardY,
-              rx2: dragEndX,
-              ry2: cardY,
-              steps: 32,
-            });
-            if (dragRes.ok && typeof dragRes.x === 'number' && typeof dragRes.y === 'number') {
-              lastScriptCursorRef.current = { x: dragRes.x, y: dragRes.y };
+          if (wheelCheck.movedForward) {
+            dexWheelCalibrated = true;
+          } else if (!dexWheelCalibrated && !scriptAbortRef.current) {
+            // 首輪若方向相反或未前進，自動反轉滾輪方向再試一次並鎖定正確方向！
+            const flippedSign: -1 | 1 = dexWheelSign === -1 ? 1 : -1;
+            setScriptStatusText('🤖 自動校準圖志滾輪方向中...');
+            const flipNotches = wheelCheck.movedAny ? 8 : 6;
+            const flipCheck = await sendWheelAndCheck(flipNotches, flippedSign);
+            if (flipCheck.movedForward) {
+              dexWheelSign = flippedSign;
+              dexWheelCalibrated = true;
+              wheelCheck = flipCheck;
             }
-            if (await sleepCheckAbort(950)) break;
-            advanced = await didStripAdvance();
+          } else if (dexWheelCalibrated && !wheelCheck.movedForward && !scriptAbortRef.current) {
+            // 若遊戲靈敏度偏低導致 5 格沒跨出新卡片，補捲 4 格
+            wheelCheck = await sendWheelAndCheck(4, dexWheelSign);
           }
 
-          // 若拖曳被回拉或未翻動，立刻改用滑鼠滾輪並記憶在本輪自動沿用滾輪！
-          if (!advanced && !scriptAbortRef.current) {
+          if (!wheelCheck.movedForward && !wheelCheck.movedAny && round === 0 && !scriptAbortRef.current) {
             setScriptStatusText(
-              preferWheelForDex
-                ? `🤖 使用滑鼠滾輪捲動下方圖志列表（準備第 ${round + 2} 輪）...`
-                : '🤖 偵測到拖曳回拉或未翻動，自動改用滑鼠滾輪捲動底部列表...'
+              '⚠️ 底部列表未捲動！請確認已以系統管理員啟動「藍原小助手.exe」，且游標區域未被其他視窗擋住'
             );
-            await scrollStripByWheel();
-            advanced = await didStripAdvance();
-            if (advanced && !preferWheelForDex) {
-              preferWheelForDex = true;
-            }
-            if (!advanced && round === 0) {
-              setScriptStatusText(
-                '⚠️ 遊戲畫面完全沒反應！請確認以系統管理員啟動「藍原小助手.exe」，或改用 Seize 輸入模式！'
-              );
-              onToast('⚠️ 偵測到翻頁無反應，請確認管理員權限或改用 Seize 模式！');
-            }
+            onToast('⚠️ 偵測到滾輪未生效，請確認管理員權限或改用 Seize 模式！');
           }
         }
       } else {
