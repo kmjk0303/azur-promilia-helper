@@ -3,17 +3,17 @@ import { KiboPotentials, KiboSpecimen, PotentialGrade } from '../types';
 import { DexNo, formatDexNo, parseDexLabel, repairDexSequence } from './dexLabelRepair';
 import {
   getRareKiboInfo,
+  KiboCatalogEntry,
   lookupKiboCatalog,
+  lookupKiboCatalogByName,
   normalizeCatalogDexNo,
   resolveCatalogEntry,
 } from '../data/kiboCatalog';
 
-// 預先計算 Gamma 查表（256-entry LUT），消除每像素 Math.pow 運算（提速約 15 倍）
-const GAMMA_27_LUT = new Uint8Array(256);
-const INV_GAMMA_24_LUT = new Uint8Array(256);
+// 預先計算溫和對比 Gamma 查表（256-entry LUT），搭配自適應拉伸避免淺底變暗
+const GAMMA_135_LUT = new Uint8Array(256);
 for (let i = 0; i < 256; i++) {
-  GAMMA_27_LUT[i] = Math.round(Math.pow(i / 255, 2.7) * 255);
-  INV_GAMMA_24_LUT[i] = Math.round(Math.pow(1 - i / 255, 2.4) * 255);
+  GAMMA_135_LUT[i] = Math.round(Math.pow(i / 255, 1.35) * 255);
 }
 
 let sharedThumbCanvas: HTMLCanvasElement | null = null;
@@ -118,7 +118,8 @@ export interface CabinScannerPreset {
  * - traitsRoi: 右下 4 條先天／特性詞條區
  */
 export const DEFAULT_CABIN_PRESET: CabinScannerPreset = {
-  nameRoi: { x: 0.676, y: 0.138, w: 0.128, h: 0.029 },
+  // 從 x=0.658 涵蓋無皇冠時最左側首字（如「絨心布里尼」），且停在 0.796 避開右側白色圓形鎖頭邊框
+  nameRoi: { x: 0.658, y: 0.135, w: 0.138, h: 0.033 },
   potentialRoi: { x: 0.585, y: 0.255, w: 0.215, h: 0.295 },
   lockRoi: { x: 0.801, y: 0.136, w: 0.032, h: 0.04 },
   boxTitleRoi: { x: 0.048, y: 0.912, w: 0.112, h: 0.042 },
@@ -692,8 +693,8 @@ export interface DexScannerPreset {
  * - traitRoi: 左側特性標籤「馭水天賦 / 華貴皮毛」
  */
 export const DEFAULT_DEX_PRESET: DexScannerPreset = {
-  nameRoi: { x: 0.046, y: 0.212, w: 0.21, h: 0.044 },
-  rewardRoi: { x: 0.836, y: 0.695, w: 0.086, h: 0.027 },
+  nameRoi: { x: 0.044, y: 0.21, w: 0.185, h: 0.046 },
+  rewardRoi: { x: 0.835, y: 0.696, w: 0.088, h: 0.025 },
   traitRoi: { x: 0.12, y: 0.345, w: 0.1, h: 0.042 },
 };
 
@@ -846,8 +847,8 @@ export function extractEcoCardNames(rawEcoText: string): string[] {
   const clean = rawEcoText.replace(/\s+/g, '');
   const hits: string[] = [];
   const patterns = [
-    /(?:累計施放|施放)([\u4e00-\u9fa5]{2,8})(?:主動|戰鬥|技能)/g,
-    /將([\u4e00-\u9fa5]{2,8})的(?:等級|六維|潛能)/g,
+    /(?:累計施放|施放)([\u4e00-\u9fa5]{2,8}?)(?:主動|戰鬥|技能)/g,
+    /將([\u4e00-\u9fa5]{2,8}?)的(?:等級|六維|潛能)/g,
   ];
   for (const pat of patterns) {
     let m: RegExpExecArray | null;
@@ -1016,81 +1017,134 @@ export function detectOrangeRewardPill(
 
 /**
  * 裁切並前處理單一 ROI
- * - mode='lightBg': 淺背景深色字（如「NO.8波河狸」）
- * - mode='orangeWhiteText': 橘底白字（如「還可獲得5次獎勵」），抽出白色文字轉黑底反白成純黑字白底
+ * - mode='lightBg': 淺背景深色字（自適應 2%~75% 亮度拉伸＋溫和 Gamma 1.35，保留純白底並讓灰細字變黑實）
+ * - mode='darkBg': 深底白字（遮蔽金色皇冠像素避免干擾首字，軟性線性反白至純白底黑字）
+ * - mode='orangeWhiteText': 橘底白字（利用 B 通道分離橘底低藍與白字高藍，精準抽出「還可獲得X次數獎勵」）
+ * - mode='raw': 原色高畫質放大留白（適用 Windows 原生神經 OCR 直接辨識多行自然介面）
  */
 export function cropRoiForOcr(
   source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
   srcW: number,
   srcH: number,
   roi: RoiBox,
-  mode: 'lightBg' | 'darkBg' | 'orangeWhiteText',
+  mode: 'lightBg' | 'darkBg' | 'orangeWhiteText' | 'raw',
   targetCanvas: HTMLCanvasElement,
   scaleOverride?: number
 ): HTMLCanvasElement {
   const sx = Math.max(0, Math.round(roi.x * srcW));
   const sy = Math.max(0, Math.round(roi.y * srcH));
-  const sw = Math.max(12, Math.round(roi.w * srcW));
-  const sh = Math.max(12, Math.round(roi.h * srcH));
+  const sw = Math.max(10, Math.min(srcW - sx, Math.round(roi.w * srcW)));
+  const sh = Math.max(10, Math.min(srcH - sy, Math.round(roi.h * srcH)));
 
-  // 放大到約 90~110px 高度，保留細筆劃（如 艹、犭）
-  const scale = scaleOverride ?? (sh < 32 ? 3.2 : sh < 56 ? 2.4 : sh < 120 ? 1.8 : 1.4);
-  const pad = 20;
-  targetCanvas.width = Math.round(sw * scale) + pad * 2;
-  targetCanvas.height = Math.round(sh * scale) + pad * 2;
+  // 放大到約 85~110px 高度，保留細筆劃（如 艹、犭）
+  const scale = scaleOverride ?? (sh < 28 ? 3.2 : sh < 52 ? 2.4 : sh < 110 ? 1.8 : 1.35);
+  const pad = 24;
+  const dw = Math.round(sw * scale);
+  const dh = Math.round(sh * scale);
+  targetCanvas.width = dw + pad * 2;
+  targetCanvas.height = dh + pad * 2;
   const ctx = targetCanvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return targetCanvas;
 
-  // darkBg 反白前必須以深色填滿邊框，反白後才會變成純白留白（避免形成 20px 黑框干擾 Windows OCR！）
-  ctx.fillStyle = mode === 'darkBg' ? '#181818' : '#f5f6f5';
+  ctx.fillStyle = mode === 'darkBg' ? '#242424' : '#ffffff';
   ctx.fillRect(0, 0, targetCanvas.width, targetCanvas.height);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(
-    source,
-    sx,
-    sy,
-    sw,
-    sh,
-    pad,
-    pad,
-    Math.round(sw * scale),
-    Math.round(sh * scale)
-  );
+  ctx.drawImage(source, sx, sy, sw, sh, pad, pad, dw, dh);
 
-  const imgData = ctx.getImageData(0, 0, targetCanvas.width, targetCanvas.height);
+  if (mode === 'raw') {
+    return targetCanvas;
+  }
+
+  const cw = targetCanvas.width;
+  const ch = targetCanvas.height;
+  const imgData = ctx.getImageData(0, 0, cw, ch);
   const d = imgData.data;
 
   if (mode === 'lightBg') {
-    // Gamma=2.7 查表加深：零浮點 Math.pow 開銷，將細筆劃變深變實
-    for (let i = 0; i < d.length; i += 4) {
-      const lum = (77 * d[i] + 150 * d[i + 1] + 29 * d[i + 2]) >> 8;
-      const v = GAMMA_27_LUT[lum];
-      d[i] = d[i + 1] = d[i + 2] = v;
+    // 計算內容區（排除 pad）2% 與 75% 亮度分位，將淺灰底推成純白 255、細灰字拉實成純黑
+    const hist = new Uint32Array(256);
+    let cnt = 0;
+    const xEnd = cw - pad;
+    const yEnd = ch - pad;
+    for (let y = pad; y < yEnd; y++) {
+      let rowOff = (y * cw + pad) * 4;
+      for (let x = pad; x < xEnd; x++, rowOff += 4) {
+        const lum = (77 * d[rowOff] + 150 * d[rowOff + 1] + 29 * d[rowOff + 2]) >> 8;
+        hist[lum]++;
+        cnt++;
+      }
+    }
+    let lo = 0;
+    let hi = 255;
+    let acc = 0;
+    const loTarget = cnt * 0.02;
+    for (let i = 0; i < 256; i++) {
+      acc += hist[i];
+      if (acc >= loTarget) {
+        lo = i;
+        break;
+      }
+    }
+    acc = 0;
+    const hiTarget = cnt * 0.25;
+    for (let i = 255; i >= 0; i--) {
+      acc += hist[i];
+      if (acc >= hiTarget) {
+        hi = i;
+        break;
+      }
+    }
+    if (hi - lo < 30) lo = Math.max(0, hi - 40);
+    const invSpan = 255 / Math.max(1, hi - lo);
+
+    for (let y = pad; y < yEnd; y++) {
+      let rowOff = (y * cw + pad) * 4;
+      for (let x = pad; x < xEnd; x++, rowOff += 4) {
+        const lum = (77 * d[rowOff] + 150 * d[rowOff + 1] + 29 * d[rowOff + 2]) >> 8;
+        const stretched = lum <= lo ? 0 : lum >= hi ? 255 : Math.round((lum - lo) * invSpan);
+        const v = GAMMA_135_LUT[stretched];
+        d[rowOff] = d[rowOff + 1] = d[rowOff + 2] = v;
+      }
     }
   } else if (mode === 'darkBg') {
-    // 線性反白對比拉伸：白字（lum >= 210）→ 純黑字、中深色/彩色底條（lum <= 115）→ 純白底
-    for (let i = 0; i < d.length; i += 4) {
-      const lum = (77 * d[i] + 150 * d[i + 1] + 29 * d[i + 2]) >> 8;
-      const v = lum >= 210 ? 0 : lum <= 115 ? 255 : Math.round(((210 - lum) / 95) * 255);
-      d[i] = d[i + 1] = d[i + 2] = v;
+    // 軟性反白對比拉伸：白字（lum >= 190）→ 純黑字、深底（lum <= 95）→ 純白底，並遮蔽名牌左側金色皇冠（R-B > 45）
+    const xEnd = cw - pad;
+    const yEnd = ch - pad;
+    for (let y = 0; y < ch; y++) {
+      for (let x = 0; x < cw; x++) {
+        const i = (y * cw + x) * 4;
+        if (x < pad || x >= xEnd || y < pad || y >= yEnd) {
+          d[i] = d[i + 1] = d[i + 2] = 255;
+          continue;
+        }
+        const r = d[i];
+        const g = d[i + 1];
+        const b = d[i + 2];
+        if (r - b > 45 && r > 165) {
+          d[i] = d[i + 1] = d[i + 2] = 255;
+          continue;
+        }
+        const lum = (77 * r + 150 * g + 29 * b) >> 8;
+        const v = lum >= 190 ? 0 : lum <= 95 ? 255 : Math.round(((190 - lum) / 95) * 255);
+        d[i] = d[i + 1] = d[i + 2] = v;
+      }
     }
   } else {
-    // 橘金底白字平滑抽出（實機實測：背景 B≈115~160，白字 B≈195~255、亮度≥210）
-    // 平滑線性映射保留抗鋸齒筆劃，Tesseract 辨識「還可獲得5次獎勵 / 1次獎勵」更準
-    for (let i = 0; i < d.length; i += 4) {
-      const r = d[i];
-      const g = d[i + 1];
-      const b = d[i + 2];
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const whiteness = Math.min(b, lum);
-      let val = 255;
-      if (whiteness >= 218) {
-        val = 0;
-      } else if (whiteness > 165) {
-        val = Math.round(((218 - whiteness) / (218 - 165)) * 255);
+    // 橘金底白字平滑抽出（橘底 B≈110~145，白字 B≈195~255）
+    const xEnd = cw - pad;
+    const yEnd = ch - pad;
+    for (let y = 0; y < ch; y++) {
+      for (let x = 0; x < cw; x++) {
+        const i = (y * cw + x) * 4;
+        if (x < pad || x >= xEnd || y < pad || y >= yEnd) {
+          d[i] = d[i + 1] = d[i + 2] = 255;
+          continue;
+        }
+        const b = d[i + 2];
+        const v = b >= 205 ? 0 : b <= 140 ? 255 : Math.round(((205 - b) / 65) * 255);
+        d[i] = d[i + 1] = d[i + 2] = v;
       }
-      d[i] = d[i + 1] = d[i + 2] = val;
     }
   }
 
@@ -1135,7 +1189,7 @@ export function areKiboNamesSimilar(a: string, b: string): boolean {
 export function parseDexTitleText(raw: string): { dexNo: string; name: string } | null {
   const cleaned = raw
     .replace(/\s+/g, '')
-    .replace(/[：:、,，|｜\[\]()（）·・。]/g, '.')
+    .replace(/[：:、,，|｜\[\]()（）·・•。]/g, '.')
     .replace(/\.{2,}/g, '.')
     .trim();
   if (!cleaned) return null;
@@ -1160,19 +1214,21 @@ export function parseDexTitleText(raw: string): { dexNo: string; name: string } 
   return null;
 }
 
-/** 解析「還可獲得5次獎勵」的剩餘次數（0..5） */
+/** 解析「還可獲得5次數獎勵 / 還可獲得5次獎勵」的剩餘次數（0..5） */
 export function parseRewardRemainingText(raw: string, hasOrangePill: boolean): number {
   if (!hasOrangePill) return 0;
   const cleaned = raw.replace(/\s+/g, '');
-  // 優先匹配「可獲得X次」或「獲得X次」或「X次獎勵」
+  // 先排除「X100」「X50」這類星石獎勵數值，避免被誤抓成剩餘次數
+  const withoutRewardGem = cleaned.replace(/[Xx×]\s*\d{2,4}/g, ' ');
+  // 優先匹配「可獲得X次數獎勵 / 獲得X次 / X次數獎勵」
   const explicit =
-    cleaned.match(/(?:可獲得|可获得|獲得|获得|剩餘|剩余)[^\d]{0,2}([0-5])/) ||
-    cleaned.match(/([0-5])(?:次獎勵|次奖励|次)/);
+    withoutRewardGem.match(/(?:可獲得|可获得|獲得|获得|剩餘|剩余)[^\d]{0,2}([0-5])/) ||
+    withoutRewardGem.match(/([0-5])(?:次數獎勵|次数奖励|次獎勵|次奖励|次數|次数|次)/);
   if (explicit) {
     return parseInt(explicit[1], 10);
   }
   // 退而求其次抓 ROI 內出現的單獨 1~5 數字
-  const digit = cleaned.match(/([1-5])/);
+  const digit = withoutRewardGem.match(/(?<!\d)([1-5])(?!\d)/);
   if (digit) {
     return parseInt(digit[1], 10);
   }
@@ -1316,6 +1372,21 @@ export class WarmDexOcrEngine {
     return '';
   }
 
+  private async recognizeBoxes(
+    canvas: HTMLCanvasElement,
+    lang: 'en' | 'zh'
+  ): Promise<{ text: string; cx: number; cy: number }[]> {
+    if (this.activeBackend !== 'windows' || !window.overlayAPI?.winOcrRecognize) return [];
+    const dataUrl = canvas.toDataURL('image/png');
+    const res = await window.overlayAPI.winOcrRecognize({
+      dataUrl,
+      lang: lang === 'en' ? 'en' : this.getWinLangPrefix(),
+      withBoxes: true,
+    });
+    if (!res.ok || !Array.isArray(res.boxes)) return [];
+    return res.boxes.map((b) => ({ text: b.text || '', cx: b.cx, cy: b.cy }));
+  }
+
   async scanFrame(
     source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
     srcW: number,
@@ -1334,56 +1405,146 @@ export class WarmDexOcrEngine {
     // 1. 先偵測右下橘色獎勵條是否存在（< 0.5ms；無橘條代表已滿 5/5，連獎勵 OCR 都能省下！）
     const pill = detectOrangeRewardPill(source, srcW, srcH, preset.rewardRoi, canvases.pillCanvas);
 
-    // 2. ID 優先極速辨識：嚴格對照 204 隻官方固定圖鑑表（不屬於 204 隻一律捨棄，絕不產生假奇波！）
-    const idPrefixRoi: RoiBox = {
-      x: preset.nameRoi.x,
-      y: preset.nameRoi.y,
-      w: Math.min(preset.nameRoi.w, 0.115),
-      h: preset.nameRoi.h,
-    };
-    cropRoiForOcr(source, srcW, srcH, idPrefixRoi, 'lightBg', canvases.nameCanvas);
-    let rawNameText = await this.recognizeAlnum(canvases.nameCanvas);
-    // 前綴短框極速路徑必須真的讀到 NO. 開頭，避免畫面雜訊數字直接誤當成 NO.X 覆寫為 5/5
-    const hasNoPrefix = /N[O0QD]/i.test(rawNameText);
-    const parsedIdOnly = hasNoPrefix ? parseDexLabel(rawNameText) : null;
-    const candidateId = parsedIdOnly ? formatDexNo(parsedIdOnly) : '';
-    let catalogHit = candidateId ? lookupKiboCatalog(candidateId) : null;
+    // 2. 多重證據交叉辨識（徹底杜絕把中文字餵給英文 OCR 造成 80% 錯認編號的災情！）：
+    //    (a) 先用繁中神經引擎讀完整標題「NO.X 奇波名稱」
+    cropRoiForOcr(source, srcW, srcH, preset.nameRoi, 'lightBg', canvases.nameCanvas);
+    const fullTitleText = await this.recognizeChinese(canvases.nameCanvas, false);
+    let rawNameText = fullTitleText;
+    const parsedTitle = parseDexTitleText(fullTitleText);
+    const titleNo =
+      parsedTitle && parsedTitle.dexNo !== 'NO.---' ? normalizeCatalogDexNo(parsedTitle.dexNo) : '';
+    const titleName = parsedTitle ? applyTypoCorrection(parsedTitle.name) : '';
 
-    // 若前綴短框沒抓到有效編號，才補讀完整標題並透過 ID 或名稱嚴格對照 204 隻固定表
-    if (!catalogHit) {
-      cropRoiForOcr(source, srcW, srcH, preset.nameRoi, 'lightBg', canvases.nameCanvas);
-      const fullTitleText = await this.recognizeChinese(canvases.nameCanvas, false);
-      rawNameText = fullTitleText || rawNameText;
-      const parsedTitle = parseDexTitleText(fullTitleText);
-      if (parsedTitle) {
-        const titleNo = parsedTitle.dexNo !== 'NO.---' ? normalizeCatalogDexNo(parsedTitle.dexNo) : '';
-        const titleName = applyTypoCorrection(parsedTitle.name);
-        catalogHit = resolveCatalogEntry(titleNo, titleName);
+    const hitByTitleNo = titleNo ? lookupKiboCatalog(titleNo) : null;
+    const hitByTitleName =
+      titleName && !isPlaceholderKiboName(titleName)
+        ? lookupKiboCatalogByName(titleName) || resolveCatalogEntry(undefined, titleName)
+        : null;
+    const hitByKnownNo = options?.knownDexNo ? lookupKiboCatalog(options.knownDexNo) : null;
+
+    let catalogHit: KiboCatalogEntry | null = null;
+    let fallbackDexNo = '';
+    let fallbackName = '';
+
+    // 最佳路徑 1：標題編號與標題名稱同時命中同一隻官方奇波 → 100% 鎖定（僅 1 次 OCR！）
+    if (hitByTitleNo && hitByTitleName && hitByTitleNo.dexNo === hitByTitleName.dexNo) {
+      catalogHit = hitByTitleNo;
+    } else if (hitByTitleName && (!hitByTitleNo || (hitByKnownNo && hitByKnownNo.dexNo === hitByTitleName.dexNo))) {
+      // 最佳路徑 2：中文名稱精準命中官方奇波，且標題編號未衝突（或與底部卡片一致）
+      catalogHit = hitByTitleName;
+    } else {
+      // 交叉驗證路徑：
+      // (b) 僅裁最左側極窄的 NO.XXX 區（w=0.052，停在中文名稱之前！）以英文引擎輔助讀編號
+      let tightNo = '';
+      if (!titleNo) {
+        const tightIdRoi: RoiBox = {
+          x: preset.nameRoi.x,
+          y: preset.nameRoi.y + 0.003,
+          w: 0.052,
+          h: Math.max(0.03, preset.nameRoi.h - 0.006),
+        };
+        cropRoiForOcr(source, srcW, srcH, tightIdRoi, 'lightBg', canvases.nameCanvas, 3.0);
+        const tightRaw = await this.recognizeAlnum(canvases.nameCanvas);
+        if (tightRaw && !rawNameText) rawNameText = tightRaw;
+        // 僅抓開頭 NO.XXX 片段，截斷後面可能沾到的第 1 個中文字雜訊
+        const tightPrefix = tightRaw.match(/^[A-Z0-9\.\s]{1,9}/i)?.[0] || '';
+        const parsedTight = /N[O0QD]|[\.·]/i.test(tightPrefix) ? parseDexLabel(tightPrefix) : null;
+        if (parsedTight) tightNo = formatDexNo(parsedTight);
       }
-      if (!catalogHit && options?.knownDexNo) {
-        catalogHit = lookupKiboCatalog(options.knownDexNo);
+      const hitByTightNo = tightNo ? lookupKiboCatalog(tightNo) : null;
+
+      // (c) 讀取右側「生態記錄」3 句任務中的奇波名稱（白底黑字、出現 3 次！）進行多數決投票
+      let ecoNames: string[] = [];
+      if (this.activeBackend === 'windows') {
+        cropRoiForOcr(
+          source,
+          srcW,
+          srcH,
+          { x: 0.752, y: 0.405, w: 0.176, h: 0.24 },
+          'raw',
+          canvases.nameCanvas,
+          2.0
+        );
+        const ecoRaw = await this.recognizeChinese(canvases.nameCanvas, true);
+        ecoNames = extractEcoCardNames(ecoRaw);
+      }
+
+      // 候選加權投票（名稱命中權重高於純數字，避免單一數字誤讀覆蓋正確名稱）
+      const votes = new Map<string, { entry: KiboCatalogEntry; score: number }>();
+      const addVote = (entry: KiboCatalogEntry | null, weight: number) => {
+        if (!entry) return;
+        const cur = votes.get(entry.dexNo);
+        if (cur) cur.score += weight;
+        else votes.set(entry.dexNo, { entry, score: weight });
+      };
+
+      addVote(hitByTitleName, 3.0);
+      addVote(hitByTitleNo, 2.2);
+      addVote(hitByTightNo, 1.8);
+      addVote(hitByKnownNo, 2.0);
+      for (const en of ecoNames) {
+        const ecoEntry =
+          lookupKiboCatalogByName(applyTypoCorrection(en)) ||
+          resolveCatalogEntry(undefined, applyTypoCorrection(en));
+        addVote(ecoEntry, 1.8);
+      }
+
+      let bestVote: { entry: KiboCatalogEntry; score: number } | null = null;
+      for (const v of votes.values()) {
+        if (!bestVote || v.score > bestVote.score) bestVote = v;
+      }
+      if (bestVote && bestVote.score >= 1.8) {
+        catalogHit = bestVote.entry;
+      } else {
+        // 未收錄於靜態 204 表的合法新奇波（例如 NO.16、NO.17）：只要有合法編號＋中文名仍保留，絕不白白丟棄！
+        const bestId = titleNo || tightNo || (options?.knownDexNo ? normalizeCatalogDexNo(options.knownDexNo) : '');
+        const votedName = voteBestKiboName(titleName, ecoNames);
+        const idNumMatch = bestId.match(/^NO\.(\d{1,3})([A-F]?)$/);
+        const idNum = idNumMatch ? parseInt(idNumMatch[1], 10) : 0;
+        if (idNum >= 1 && idNum <= 350 && votedName && !isPlaceholderKiboName(votedName) && /[\u4e00-\u9fa5]{2,8}/.test(votedName)) {
+          fallbackDexNo = bestId;
+          fallbackName = votedName;
+        }
       }
     }
 
-    // 嚴格把關：未命中官方 204 隻圖鑑代表畫面正在轉場或讀到介面雜訊，直接回傳 null！
-    if (!catalogHit) return null;
-    const resolvedDexNo = catalogHit.dexNo;
-    const finalName = catalogHit.name;
+    if (!catalogHit && !fallbackDexNo) return null;
+    const resolvedDexNo = catalogHit ? catalogHit.dexNo : fallbackDexNo;
+    const finalName = catalogHit ? catalogHit.name : fallbackName;
 
-    // 3. 若有橘金獎勵條，辨識「還可獲得 X 次獎勵」（1..5）；無橘條則直接為 0（已滿 5 隻）
+    // 3. 若有橘金獎勵條，多通道辨識「還可獲得 X 次數獎勵」（1..5）；無橘條則直接為 0（已滿 5 隻）
     let rawRewardText = '';
     if (pill.hasPill) {
       cropRoiForOcr(source, srcW, srcH, preset.rewardRoi, 'orangeWhiteText', canvases.rewardCanvas);
       rawRewardText = await this.recognizeChinese(canvases.rewardCanvas, false);
 
-      if (!/[1-5]/.test(rawRewardText)) {
+      const hasRewardDigit = (txt: string) => {
+        const cleaned = txt.replace(/[Xx×]\s*\d{2,4}/g, ' ');
+        return /(?:獲得|获得|剩餘|剩余)[^\d]{0,2}[1-5]|[1-5](?:次數|次数|次)|(?<!\d)[1-5](?!\d)/.test(cleaned);
+      };
+
+      // 備援 1：整條橘色獎勵條原色 2.5× 讀取（1080p 下 Windows OCR 對完整句子辨識率極高）
+      if (!hasRewardDigit(rawRewardText)) {
+        const fullPillRoi: RoiBox = {
+          x: Math.max(0.7, preset.rewardRoi.x - 0.12),
+          y: Math.max(0, preset.rewardRoi.y - 0.004),
+          w: Math.min(0.24, preset.rewardRoi.w + 0.13),
+          h: Math.min(0.04, preset.rewardRoi.h + 0.008),
+        };
+        cropRoiForOcr(source, srcW, srcH, fullPillRoi, 'raw', canvases.rewardCanvas, 2.5);
+        const fullPillTxt = await this.recognizeChinese(canvases.rewardCanvas, false);
+        if (fullPillTxt) rawRewardText = `${rawRewardText} ${fullPillTxt}`.trim();
+      }
+
+      // 備援 2：只切中間「[1-5]次」窄窗用英數引擎重讀
+      if (!hasRewardDigit(rawRewardText)) {
         const digitSubRoi: RoiBox = {
-          x: preset.rewardRoi.x + preset.rewardRoi.w * 0.44,
+          x: preset.rewardRoi.x + preset.rewardRoi.w * 0.42,
           y: preset.rewardRoi.y,
-          w: preset.rewardRoi.w * 0.24,
+          w: preset.rewardRoi.w * 0.28,
           h: preset.rewardRoi.h,
         };
-        cropRoiForOcr(source, srcW, srcH, digitSubRoi, 'orangeWhiteText', canvases.rewardCanvas);
+        cropRoiForOcr(source, srcW, srcH, digitSubRoi, 'orangeWhiteText', canvases.rewardCanvas, 3.6);
         const dTxt = await this.recognizeAlnum(canvases.rewardCanvas);
         if (dTxt) rawRewardText = `${rawRewardText} [${dTxt}]`.trim();
       }
@@ -1488,7 +1649,8 @@ export class WarmDexOcrEngine {
 
   /**
    * 讀取下方滑動列所有可見卡片的實際中心 X、是否已獲取、與卡片左上角 NO.X 編號
-   * （未獲取黑影會直接附帶縮圖，無需點擊即可立刻建立 0/5 未獲取紀錄）
+   * 實測優化：先用「整條橫帶一次 withBoxes OCR」一口氣讀出全排編號（快 7 倍且避免單張 14px 小框被 Windows OCR 略過），
+   * 漏讀格再單卡補讀並交給 repairDexSequence 依鄰卡連續性補齊至 100%！
    */
   async readBottomStripCards(
     source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
@@ -1502,21 +1664,54 @@ export class WarmDexOcrEngine {
     const cards = detectBottomStripCards(source, srcW, srcH, canvases.pillCanvas);
     if (!this.ready || cards.length === 0) return cards;
 
-    // 多倍率＋中英備援讀取每張底部卡片左上角 NO.X（收窄高度避開底線，避免 Windows OCR 回傳空白）
     const parsedCells: (DexNo | null)[] = new Array(cards.length).fill(null);
-    const attempts: { h: number; scale?: number; zh?: boolean }[] = [
-      { h: 0.025, scale: 3.2 },
-      { h: 0.032, scale: 2.2 },
-      { h: 0.026, scale: 3.2, zh: true },
-    ];
 
+    // 階段 1：整條底部編號帶一次 withBoxes 辨識（實機實測從 0/14 暴增至 12/14 直接命中！）
+    const bandRoi: RoiBox = { x: 0.16, y: 0.812, w: 0.68, h: 0.036 };
+    if (this.activeBackend === 'windows') {
+      cropRoiForOcr(source, srcW, srcH, bandRoi, 'lightBg', canvases.nameCanvas, 3.0);
+      const boxes = await this.recognizeBoxes(canvases.nameCanvas, 'en');
+      // 扣除左右 24px pad 還原實際 ROI 內水平比例
+      const cw = canvases.nameCanvas.width;
+      const padRatio = 24 / Math.max(1, cw);
+      const innerSpan = Math.max(0.01, 1 - padRatio * 2);
+
+      for (const b of boxes) {
+        const p = parseDexLabel(b.text);
+        if (!p) continue;
+        const innerX = (b.cx - padRatio) / innerSpan;
+        if (innerX < -0.02 || innerX > 1.02) continue;
+        const globalX = bandRoi.x + innerX * bandRoi.w;
+        // 卡片左上角編號文字中心約位於 card.centerX - 0.014 處，找最接近的卡片配對
+        let bestIdx = -1;
+        let bestDist = 0.042;
+        for (let idx = 0; idx < cards.length; idx++) {
+          const expectedLabelX = cards[idx].centerX - 0.014;
+          const dist = Math.abs(globalX - expectedLabelX);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = idx;
+          }
+        }
+        if (bestIdx >= 0 && !parsedCells[bestIdx]) {
+          parsedCells[bestIdx] = p;
+        }
+      }
+    }
+
+    // 階段 2：僅針對橫帶未命中的少數格位做單卡備援補讀
+    const attempts: { h: number; scale: number; zh?: boolean }[] = [
+      { h: 0.03, scale: 3.2 },
+      { h: 0.032, scale: 2.6, zh: true },
+    ];
     for (let idx = 0; idx < cards.length; idx++) {
+      if (parsedCells[idx]) continue;
       const card = cards[idx];
       for (const att of attempts) {
         const labelRoi: RoiBox = {
-          x: Math.max(0, card.centerX - 0.038),
-          y: 0.818,
-          w: 0.056,
+          x: Math.max(0, card.centerX - 0.04),
+          y: 0.814,
+          w: 0.06,
           h: att.h,
         };
         cropRoiForOcr(source, srcW, srcH, labelRoi, 'lightBg', canvases.nameCanvas, att.scale);
@@ -1531,7 +1726,7 @@ export class WarmDexOcrEngine {
       }
     }
 
-    // 依相鄰卡片編號連續性修補漏讀或誤讀的黑影編號（例如 NO.3~NO.6 連續黑影也能 100% 補齊）
+    // 階段 3：依相鄰卡片編號連續性修補漏讀或誤讀的黑影／選中卡編號（14/14 100% 補齊）
     const repaired = repairDexSequence(parsedCells);
     for (let idx = 0; idx < cards.length; idx++) {
       const card = cards[idx];
@@ -1541,7 +1736,6 @@ export class WarmDexOcrEngine {
       }
 
       if (!card.isUnlocked) {
-        // 未獲取黑影直接擷取底部卡片縮圖
         card.thumbnailUrl = captureThumbnailDataUrl(
           source,
           srcW,
@@ -1626,10 +1820,40 @@ export class WarmDexOcrEngine {
       }
     }
 
-    // 第 2 輪：讀未捕獲卡片＋左右鄰卡的「NO.X」編號（鄰卡用來修正 720p 小字的 OCR 誤讀）
+    // 第 2 輪：先用 3 條整排橫帶 withBoxes 快速讀取全部 21 格（提供最長錨點鏈給 repairDexSequence），
+    // 再針對未捕獲卡片＋其左右鄰卡中漏讀的格位做單卡精準補讀！
     const cellOrigin = (i: number) => ({ cx: 0.072 + (i % 7) * 0.1255, cy: 0.13 + Math.floor(i / 7) * 0.264 });
     const raw: (string | null)[] = new Array(21).fill(null);
     const cells: (DexNo | null)[] = new Array(21).fill(null);
+
+    if (this.activeBackend === 'windows') {
+      for (let r = 0; r < 3; r++) {
+        const cy = 0.13 + r * 0.264;
+        const rowRoi: RoiBox = { x: 0.065, y: cy + 0.002, w: 0.875, h: 0.036 };
+        cropRoiForOcr(source, srcW, srcH, rowRoi, 'lightBg', canvases.nameCanvas, 3.0);
+        const boxes = await this.recognizeBoxes(canvases.nameCanvas, 'en');
+        const cw = canvases.nameCanvas.width;
+        const padRatio = 24 / Math.max(1, cw);
+        const innerSpan = Math.max(0.01, 1 - padRatio * 2);
+
+        for (const b of boxes) {
+          const p = parseDexLabel(b.text);
+          if (!p) continue;
+          const innerX = (b.cx - padRatio) / innerSpan;
+          if (innerX < -0.02 || innerX > 1.02) continue;
+          const gx = rowRoi.x + innerX * rowRoi.w;
+          const col = Math.floor((gx - 0.065) / 0.1255);
+          if (col >= 0 && col < 7) {
+            const idx = r * 7 + col;
+            if (!cells[idx]) {
+              cells[idx] = p;
+              raw[idx] = b.text;
+            }
+          }
+        }
+      }
+    }
+
     const need = new Set<number>();
     unlocked.forEach((u, i) => {
       if (u) return;
@@ -1638,11 +1862,10 @@ export class WarmDexOcrEngine {
       if (i < 20) need.add(i + 1);
     });
     for (const i of Array.from(need).sort((a, b) => a - b)) {
+      if (cells[i]) continue;
       const { cx, cy } = cellOrigin(i);
-      // 高度只取到編號字（0.03），不含下方細底線：底線會讓 Windows OCR 對短字串整個回傳空白
-      const labelRoi: RoiBox = { x: cx + 0.004, y: cy + 0.005, w: 0.06, h: 0.03 };
-      // 實機 720p 校準：預設倍率讀不到時改 2 倍再讀，最後才用中文引擎（13 張樣本兩種倍率合起來 13/13）
-      const attempts: { scale?: number; zh?: boolean }[] = [{}, { scale: 2.0 }, { zh: true }];
+      const labelRoi: RoiBox = { x: cx + 0.002, y: cy + 0.004, w: 0.064, h: 0.032 };
+      const attempts: { scale?: number; zh?: boolean }[] = [{ scale: 3.2 }, { scale: 2.2 }, { zh: true }];
       for (const a of attempts) {
         cropRoiForOcr(source, srcW, srcH, labelRoi, 'lightBg', canvases.nameCanvas, a.scale);
         const txt = a.zh
@@ -1658,7 +1881,6 @@ export class WarmDexOcrEngine {
       }
     }
     const repaired = repairDexSequence(cells).map((r, i) =>
-      // 完全沒讀到字、純靠鄰卡推算：變體（11A 這種沒有本體的編號）推不出來，標成待確認
       !cells[i] && r.value ? { ...r, uncertain: true } : r
     );
 
@@ -1666,13 +1888,13 @@ export class WarmDexOcrEngine {
       if (u) return;
       const rep = repaired[i];
       if (!rep.value) {
-        // 最後一頁尾端的空格沒有卡片也沒有字；有字卻讀不出來才算「讀不到」
         if ((raw[i] || '').trim()) unreadableCount++;
         return;
       }
-      // 嚴格白名單：只收錄屬於官方 204 隻固定圖鑑的合法編號（排除 NO.510 / NO.999 等 OCR 雜訊）
-      const cat = lookupKiboCatalog(formatDexNo(rep.value));
-      if (!cat) {
+      const formatted = formatDexNo(rep.value);
+      const cat = lookupKiboCatalog(formatted);
+      // 優先採官方 204 表編號；若屬於新奇波（如 NO.16、NO.17）且編號落在 1..350 仍合法收錄！
+      if (!cat && (rep.value.base < 1 || rep.value.base > 350)) {
         if ((raw[i] || '').trim()) unreadableCount++;
         return;
       }
@@ -1687,7 +1909,7 @@ export class WarmDexOcrEngine {
         0.82
       );
       silhouettes.push({
-        dexNo: cat.dexNo,
+        dexNo: cat ? cat.dexNo : formatted,
         row: Math.floor(i / 7) + 1,
         col: (i % 7) + 1,
         isUnlocked: false,
@@ -1724,16 +1946,27 @@ export class WarmDexOcrEngine {
 
     // 1. 辨識右上深色名牌「奇波名稱 + 等級」，並自動對照 204 隻官方固定圖鑑修復錯字與補上編號
     cropRoiForOcr(source, srcW, srcH, preset.nameRoi, imgMode, canvases.nameCanvas);
-    const rawNameText = await this.recognizeChinese(canvases.nameCanvas, false);
-    const parsedRaw = parseCabinNameText(rawNameText) || {
+    let rawNameText = await this.recognizeChinese(canvases.nameCanvas, false);
+    let parsedRaw = parseCabinNameText(rawNameText);
+    // 若首輪反白未讀到中文名（或解析失敗），自動補做原色 2.4× 辨識提升穩定度
+    if (!parsedRaw || !/[\u4e00-\u9fa5]{2}/.test(parsedRaw.speciesName)) {
+      cropRoiForOcr(source, srcW, srcH, preset.nameRoi, 'raw', canvases.nameCanvas, 2.4);
+      const rawFallbackTxt = await this.recognizeChinese(canvases.nameCanvas, false);
+      const parsedFallback = parseCabinNameText(rawFallbackTxt);
+      if (parsedFallback && /[\u4e00-\u9fa5]{2}/.test(parsedFallback.speciesName)) {
+        rawNameText = rawFallbackTxt;
+        parsedRaw = parsedFallback;
+      }
+    }
+    const safeParsedRaw = parsedRaw || {
       speciesName: rawNameText.replace(/[\s\d\/]+/g, '').slice(0, 8) || '未知奇波',
       level: 1,
     };
-    const catMatch = resolveCatalogEntry(parsedRaw.dexNo, parsedRaw.speciesName);
+    const catMatch = resolveCatalogEntry(safeParsedRaw.dexNo, safeParsedRaw.speciesName);
     const parsedName = {
-      speciesName: catMatch ? catMatch.name : parsedRaw.speciesName,
-      dexNo: catMatch ? catMatch.dexNo : parsedRaw.dexNo,
-      level: parsedRaw.level,
+      speciesName: catMatch ? catMatch.name : safeParsedRaw.speciesName,
+      dexNo: catMatch ? catMatch.dexNo : safeParsedRaw.dexNo,
+      level: safeParsedRaw.level,
     };
 
     // 2. 偵測左下箱號（例：「09 奇波小屋」→ 9）

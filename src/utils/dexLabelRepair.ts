@@ -15,26 +15,51 @@ export interface DexNo {
 
 export const formatDexNo = (n: DexNo) => `NO.${n.base}${n.suffix}`;
 
-/** 把 OCR 常見誤讀字元換回數字（只在有 NO. 前綴時才做 I/L/|→1 替換，避免單純介面符號 "|" / "I" 被誤判成 NO.1！） */
+/**
+ * 把 OCR 常見誤讀字元換回數字：
+ * - 處理小字卡片上 NO. 常見誤讀（SO. / YO. / VO. / 80. / 50. / MO. / )X0. / •o. / INO. 等），
+ *   只要出現「前綴 + 點號 + 編號」，就專取點號後的編號區（避免 80.13 被誤抓成 NO.80！）。
+ * - 編號區內才將 I/L/|/!/]/[ 還原為 1、U(在 A-F 前) 還原為 11、O/Q 還原為 0。
+ */
 export function normalizeDexLabelText(raw: string): string {
   let t = raw.replace(/\s+/g, '').toUpperCase();
-  // 「NO」本身的 0／Q 誤讀
-  t = t.replace(/^[N][0OQD]/, 'NO');
-  // 編號區：NO. 之後到字串尾
-  const m = t.match(/^(NO\.?)(.*)$/);
-  if (!m) {
-    return t.replace(/(?<=\d)[OQ]|[OQ](?=\d)/g, '0');
+  if (!t) return '';
+
+  // 1. 偵測「前綴 + 分隔點（. / · / • / , / : / 。）+ 編號主體」
+  // 例：NO.IIA / so.l / vo.10 / YO.13A / 80.13 / )X0.13A / •o.13A / NO.UA
+  const dotMatch = t.match(/^(?:[A-Z0-9\)\(\]\[\|•·、,]{1,4})[\.·•,:。]+(.+)$/);
+  let body = '';
+  if (dotMatch) {
+    body = dotMatch[1];
+  } else {
+    // 無點號但明顯以 NO / N0 / SO / VO / YO 開頭
+    t = t.replace(/^[NSVYM][0OQD]/, 'NO');
+    const noMatch = t.match(/^NO(.*)$/);
+    if (noMatch) {
+      body = noMatch[1];
+    } else {
+      // 無前綴、無點號：絕不把純符號 "|" 或 "I" 誤判成 NO.1，僅處理數字旁的 O/Q
+      return t.replace(/(?<=\d)[OQ]|[OQ](?=\d)/g, '0');
+    }
   }
-  const body = m[2].replace(/[I|!\]\[L]/g, '1').replace(/(?<=\d)[OQ]|[OQ](?=\d)/g, '0');
+
+  // 清理編號主體：11A 常被讀成 IIA / UA / L1A / 11X
+  body = body
+    .replace(/^U([A-F])$/, '11$1')
+    .replace(/[I|!\]\[L]/g, '1')
+    .replace(/[OQ]/g, '0')
+    .replace(/^(\d{1,3})X$/, '$1A');
+
   return 'NO.' + body;
 }
 
 export function parseDexLabel(raw: string): DexNo | null {
   const t = normalizeDexLabelText(raw);
-  const m = t.match(/NO\.?(\d{1,3})([A-F]?)/) || t.match(/(\d{1,3})([A-F]?)/);
+  // 嚴格優先取 NO. 之後的數字，避免前綴雜訊搶先匹配
+  const m = t.match(/NO\.?(\d{1,3})([A-F]?)/) || t.match(/^(\d{1,3})([A-F]?)$/);
   if (!m) return null;
   const base = parseInt(m[1], 10);
-  if (!Number.isFinite(base) || base <= 0) return null;
+  if (!Number.isFinite(base) || base <= 0 || base > 350) return null;
   return { base, suffix: m[2] || '' };
 }
 

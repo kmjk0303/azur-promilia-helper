@@ -118,8 +118,8 @@ interface CabinLogItem {
 
 type ScanLogItem = DexLogItem | CabinLogItem;
 
-const DEX_PRESET_KEY = 'azur_promilia_dex_roi_preset_v2';
-const CABIN_PRESET_KEY = 'azur_promilia_cabin_roi_preset_v4';
+const DEX_PRESET_KEY = 'azur_promilia_dex_roi_preset_v3';
+const CABIN_PRESET_KEY = 'azur_promilia_cabin_roi_preset_v5';
 const CABIN_LOCK_RULES_KEY = 'azur_promilia_cabin_lock_rules_v1';
 
 type CabinUnlockMode = 'list_only' | 'no_high_potential' | 'below_grade';
@@ -1350,6 +1350,8 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
           let currentDisplayedDexNo = '';
           let emptyRounds = 0;
           let totalProcessed = 0;
+          // 若拖曳出現回拉或未翻動，該次連掃後續輪次自動改用滑鼠滾輪避免反覆回拉
+          let preferWheelForDex = false;
 
           for (let round = 0; round < scriptRounds; round++) {
           if (scriptAbortRef.current) break;
@@ -1383,27 +1385,39 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
             if (scriptAbortRef.current) break;
             const card = cardsToRun[i];
 
-            // 1. 若為「未獲取黑影」→ 嚴格對照 204 隻固定圖鑑建檔為 0/5（非官方編號一律忽略，零誤增、零點擊！）
+            // 1. 若為「未獲取黑影」→ 優先對照 204 隻固定圖鑑建檔為 0/5（若為新奇波 NO.1~NO.350 亦合法收錄，零點擊！）
             if (!card.isUnlocked) {
               const cat = card.dexNo ? lookupKiboCatalog(card.dexNo) : null;
-              if (cat && !seenDexSet.has(cat.dexNo)) {
-                seenDexSet.add(cat.dexNo);
+              const fallbackMatch = !cat && card.dexNo ? card.dexNo.match(/^NO\.(\d{1,3})([A-F]?)$/) : null;
+              const fallbackNum = fallbackMatch ? parseInt(fallbackMatch[1], 10) : 0;
+              const validDexNo = cat
+                ? cat.dexNo
+                : fallbackNum >= 1 && fallbackNum <= 350
+                ? card.dexNo!
+                : '';
+              const validName = cat
+                ? cat.name
+                : validDexNo
+                ? getCatalogKiboName(validDexNo)
+                : '';
+              if (validDexNo && !seenDexSet.has(validDexNo)) {
+                seenDexSet.add(validDexNo);
                 newInThisRound++;
                 totalProcessed++;
                 lastResultKeyRef.current = '';
                 recordDexResult({
-                  dexNo: cat.dexNo,
-                  name: cat.name,
+                  dexNo: validDexNo,
+                  name: validName,
                   remainingRewards: 5,
                   capturedCount: 0,
                   hasOrangePill: true,
                   orangeRatio: 1,
                   imageDataUrl: card.thumbnailUrl,
-                  rawNameText: cat.dexNo,
+                  rawNameText: validDexNo,
                   rawRewardText: '未獲取黑影 (0/5)',
                   elapsedMs: 15,
                 });
-                setScriptStatusText(`🤖 第 ${round + 1} 輪：已記錄未獲取 ${cat.dexNo} ${cat.name}（0/5・還差5隻）`);
+                setScriptStatusText(`🤖 第 ${round + 1} 輪：已記錄未獲取 ${validDexNo} ${validName}（0/5・還差5隻）`);
               }
               continue;
             }
@@ -1594,8 +1608,11 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
           if (scriptAbortRef.current || round === scriptRounds - 1) break;
           if (await checkUserMovedMouse()) break;
 
-          // 向左平滑拖曳下方滑動列（0.72 → 0.28 約移動 5 張卡並留 2 張重疊防跳號），並用客戶區畫面比對確認真的有翻動！
+          // 向左平穩翻動下方滑動列，並用「底部卡片編號比對 + 像素指紋」雙重確認沒回拉！
           const stripRoi = { x: 0.18, y: 0.82, w: 0.62, h: 0.13 };
+          const beforeStripIds = cardsToRun.map((c) => c.dexNo).filter(Boolean) as string[];
+          const beforeLastId = beforeStripIds[beforeStripIds.length - 1] || '';
+          const beforeFirstId = beforeStripIds[0] || '';
           const fBeforeDrag = await getNavFrame();
           const sigBeforeDrag = fBeforeDrag
             ? computeRoiSignature(
@@ -1607,63 +1624,83 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
               )
             : null;
 
-          let dragStartX = Math.min(0.72, cardsToRun[cardsToRun.length - 1]?.centerX || 0.72);
-          let dragEndX = Math.max(0.28, cardsToRun[0]?.centerX || 0.28);
-          if (dragStartX - dragEndX < 0.28) {
-            dragStartX = 0.72;
-            dragEndX = 0.28;
-          }
-          setScriptStatusText(`🤖 正在向左滑動下方圖志列表（準備第 ${round + 2} 輪）...`);
-          const dragRes = await api.inputDragPct({
-            rx1: dragStartX,
-            ry1: cardY,
-            rx2: dragEndX,
-            ry2: cardY,
-            steps: 22,
-          });
-          if (dragRes.ok && typeof dragRes.x === 'number' && typeof dragRes.y === 'number') {
-            lastScriptCursorRef.current = { x: dragRes.x, y: dragRes.y };
-          }
-          if (await sleepCheckAbort(950)) break;
+          const didStripAdvance = async (): Promise<boolean> => {
+            const fNow = await getNavFrame();
+            if (!fNow) return false;
+            const afterCards = await engine.readBottomStripCards(fNow.el, fNow.w, fNow.h, canvases);
+            const afterIds = afterCards.map((c) => c.dexNo).filter(Boolean) as string[];
+            if (beforeStripIds.length >= 2 && afterIds.length >= 2) {
+              const afterFirstId = afterIds[0] || '';
+              const afterLastId = afterIds[afterIds.length - 1] || '';
+              // 若拖曳後首尾編號完全相同，代表被遊戲 ScrollRect 回拉了！
+              if (afterFirstId === beforeFirstId && afterLastId === beforeLastId) {
+                return false;
+              }
+              return true;
+            }
+            if (sigBeforeDrag) {
+              const sigAfter = computeRoiSignature(
+                fNow.el,
+                fNow.w,
+                fNow.h,
+                stripRoi,
+                canvases.sigCanvas
+              );
+              return diffSignatures(sigBeforeDrag, sigAfter) >= 5.5;
+            }
+            return true;
+          };
 
-          // 驗證拖曳後下方列表是否有變動；若未翻動，自動補送滑鼠滾輪！
-          const fAfterDrag = await getNavFrame();
-          if (sigBeforeDrag && fAfterDrag) {
-            const sigAfter = computeRoiSignature(
-              fAfterDrag.el,
-              fAfterDrag.w,
-              fAfterDrag.h,
-              stripRoi,
-              canvases.sigCanvas
+          const scrollStripByWheel = async () => {
+            if (!api.inputWheelPct) return;
+            for (let wStep = 0; wStep < 4; wStep++) {
+              if (scriptAbortRef.current) break;
+              const wRes = await api.inputWheelPct({ rx: 0.5, ry: cardY, delta: -360 });
+              if (wRes.ok && typeof wRes.x === 'number' && typeof wRes.y === 'number') {
+                lastScriptCursorRef.current = { x: wRes.x, y: wRes.y };
+              }
+              await sleepCheckAbort(220);
+            }
+            await sleepCheckAbort(650);
+          };
+
+          let advanced = false;
+          if (!preferWheelForDex) {
+            // 改用更克制且等速減速的 32 步短拖曳（0.68 → 0.34），搭配 worker 端 240ms 靜止停頓徹底消除回拉！
+            const dragStartX = 0.68;
+            const dragEndX = 0.34;
+            setScriptStatusText(`🤖 正在平穩滑動下方圖志列表（準備第 ${round + 2} 輪）...`);
+            const dragRes = await api.inputDragPct({
+              rx1: dragStartX,
+              ry1: cardY,
+              rx2: dragEndX,
+              ry2: cardY,
+              steps: 32,
+            });
+            if (dragRes.ok && typeof dragRes.x === 'number' && typeof dragRes.y === 'number') {
+              lastScriptCursorRef.current = { x: dragRes.x, y: dragRes.y };
+            }
+            if (await sleepCheckAbort(950)) break;
+            advanced = await didStripAdvance();
+          }
+
+          // 若拖曳被回拉或未翻動，立刻改用滑鼠滾輪並記憶在本輪自動沿用滾輪！
+          if (!advanced && !scriptAbortRef.current) {
+            setScriptStatusText(
+              preferWheelForDex
+                ? `🤖 使用滑鼠滾輪捲動下方圖志列表（準備第 ${round + 2} 輪）...`
+                : '🤖 偵測到拖曳回拉或未翻動，自動改用滑鼠滾輪捲動底部列表...'
             );
-            if (diffSignatures(sigBeforeDrag, sigAfter) < 4.5) {
-              setScriptStatusText('🤖 拖曳未翻動，自動改用滑鼠滾輪捲動底部列表...');
-              for (let wStep = 0; wStep < 3; wStep++) {
-                if (scriptAbortRef.current) break;
-                const wRes = await api.inputWheelPct({ rx: 0.5, ry: cardY, delta: -360 });
-                if (wRes.ok && typeof wRes.x === 'number' && typeof wRes.y === 'number') {
-                  lastScriptCursorRef.current = { x: wRes.x, y: wRes.y };
-                }
-                await sleepCheckAbort(260);
-              }
-              await sleepCheckAbort(720);
-
-              const fAfterWheel = await getNavFrame();
-              if (fAfterWheel) {
-                const sigAfterWheel = computeRoiSignature(
-                  fAfterWheel.el,
-                  fAfterWheel.w,
-                  fAfterWheel.h,
-                  stripRoi,
-                  canvases.sigCanvas
-                );
-                if (diffSignatures(sigBeforeDrag, sigAfterWheel) < 4.5 && round === 0) {
-                  setScriptStatusText(
-                    '⚠️ 遊戲畫面完全沒反應！請確認以系統管理員啟動「藍原小助手.exe」，或改用 Seize 輸入模式！'
-                  );
-                  onToast('⚠️ 偵測到翻頁無反應，請確認管理員權限或改用 Seize 模式！');
-                }
-              }
+            await scrollStripByWheel();
+            advanced = await didStripAdvance();
+            if (advanced && !preferWheelForDex) {
+              preferWheelForDex = true;
+            }
+            if (!advanced && round === 0) {
+              setScriptStatusText(
+                '⚠️ 遊戲畫面完全沒反應！請確認以系統管理員啟動「藍原小助手.exe」，或改用 Seize 輸入模式！'
+              );
+              onToast('⚠️ 偵測到翻頁無反應，請確認管理員權限或改用 Seize 模式！');
             }
           }
         }
@@ -1929,65 +1966,43 @@ export const LiveDexScannerPanel: React.FC<LiveDexScannerPanelProps> = ({
                   const lockRy = lockRoi.y + lockRoi.h / 2;
 
                   /**
-                   * 防雙擊開關安全協議（鎖頭是 Toggle 按鈕，誤點第二下會把剛鎖好的解開！）：
-                   * 1. 先記錄點擊前鎖頭 ROI 指紋
-                   * 2. 點一次後輪詢最多 1.15 秒（每 290ms 檢查一次右側金鎖 OR 左側格位金鎖）
-                   * 3. 只要確認狀態已變，或鎖頭區域外觀已明顯改變（diff >= 5.0），立刻停止絕不補點第二下！
-                   * 4. 僅在等滿 1.15 秒後完全無任何像素變化（確認第一下真漏點）才容許補點最多 1 次。
+                   * 絕對單擊安全協議（鎖頭是 Toggle 按鈕，任何重試補點都有把剛鎖好的解開的風險！）：
+                   * - 嚴格只送出「唯一 1 次」點擊，絕不進入第二輪重試循環
+                   * - 點擊後寫入跨元件冷卻時間戳（防止背景自動監看補點），並輪詢最多 1.05 秒驗證金鎖狀態
                    */
                   const toggleCabinLockSafely = async (targetLocked: boolean): Promise<boolean> => {
-                    if (!api.inputClickPct) return false;
-                    const beforeLockSig = computeRoiSignature(
-                      cabinFrame.el,
-                      cabinFrame.w,
-                      cabinFrame.h,
-                      lockRoi,
-                      canvases.sigCanvas
-                    );
-                    let maxVisualDiff = 0;
-                    for (let attempt = 0; attempt < 2; attempt++) {
-                      if (scriptAbortRef.current) return false;
-                      const clickOut = await api.inputClickPct({ rx: lockRx, ry: lockRy });
-                      if (
-                        clickOut.ok &&
-                        typeof clickOut.x === 'number' &&
-                        typeof clickOut.y === 'number'
-                      ) {
-                        lastScriptCursorRef.current = { x: clickOut.x, y: clickOut.y };
-                      }
-                      for (let poll = 0; poll < 4; poll++) {
-                        if (await sleepCheckAbort(290)) return false;
-                        const fChk = await getNavFrame();
-                        if (!fChk) continue;
-                        const goldNow = detectCabinLockGold(
-                          fChk.el,
-                          fChk.w,
-                          fChk.h,
-                          lockRoi,
-                          canvases.pillCanvas
-                        );
-                        const gridNow = isCabinSlotLockedOnGrid(
-                          fChk.el,
-                          fChk.w,
-                          fChk.h,
-                          rx,
-                          ry,
-                          canvases.pillCanvas
-                        );
-                        const matched = targetLocked ? goldNow || gridNow : !goldNow && !gridNow;
-                        if (matched) return true;
-                        const curLockSig = computeRoiSignature(
-                          fChk.el,
-                          fChk.w,
-                          fChk.h,
-                          lockRoi,
-                          canvases.sigCanvas
-                        );
-                        const diff = diffSignatures(beforeLockSig, curLockSig);
-                        if (diff > maxVisualDiff) maxVisualDiff = diff;
-                      }
-                      // 鎖頭像素已明顯變化代表第一下已生效，絕不補點第二下避免反切！
-                      if (maxVisualDiff >= 5.0) return true;
+                    if (!api.inputClickPct || scriptAbortRef.current) return false;
+                    (window as unknown as { __azurLastLockActionTs?: number }).__azurLastLockActionTs =
+                      Date.now();
+                    const clickOut = await api.inputClickPct({ rx: lockRx, ry: lockRy });
+                    if (
+                      clickOut.ok &&
+                      typeof clickOut.x === 'number' &&
+                      typeof clickOut.y === 'number'
+                    ) {
+                      lastScriptCursorRef.current = { x: clickOut.x, y: clickOut.y };
+                    }
+                    for (let poll = 0; poll < 3; poll++) {
+                      if (await sleepCheckAbort(350)) return false;
+                      const fChk = await getNavFrame();
+                      if (!fChk) continue;
+                      const goldNow = detectCabinLockGold(
+                        fChk.el,
+                        fChk.w,
+                        fChk.h,
+                        lockRoi,
+                        canvases.pillCanvas
+                      );
+                      const gridNow = isCabinSlotLockedOnGrid(
+                        fChk.el,
+                        fChk.w,
+                        fChk.h,
+                        rx,
+                        ry,
+                        canvases.pillCanvas
+                      );
+                      const matched = targetLocked ? goldNow || gridNow : !goldNow && !gridNow;
+                      if (matched) return true;
                     }
                     return false;
                   };

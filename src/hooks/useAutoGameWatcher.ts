@@ -383,7 +383,7 @@ export function useAutoGameWatcher({
             gameTitle: 'AzurPromilia',
             preferBgWindow: cfg.bgWindowCapture,
             fallbackVideo: videoRef.current,
-            maxWidth: 1280,
+            maxWidth: 1920,
           });
 
           if (!grabbed.frame) {
@@ -658,9 +658,13 @@ export function useAutoGameWatcher({
 
                   if (shouldAutoLock && window.overlayAPI?.inputClickPct) {
                     const lockAttemptKey = `${boxNo}|${res.speciesName}|${res.level}|${potSig}`;
+                    const globalLockTs =
+                      (window as unknown as { __azurLastLockActionTs?: number })
+                        .__azurLastLockActionTs || 0;
                     const recentlyTriedLock =
-                      lastLockAttemptRef.current.key === lockAttemptKey &&
-                      Date.now() - lastLockAttemptRef.current.ts < 5000;
+                      (lastLockAttemptRef.current.key === lockAttemptKey &&
+                        Date.now() - lastLockAttemptRef.current.ts < 5000) ||
+                      Date.now() - globalLockTs < 4000;
                     const lockRoi = DEFAULT_CABIN_PRESET.lockRoi;
                     const lockRx = lockRoi.x + lockRoi.w / 2;
                     const lockRy = lockRoi.y + lockRoi.h / 2;
@@ -675,13 +679,8 @@ export function useAutoGameWatcher({
 
                     if (!alreadyGold && !recentlyTriedLock) {
                       lastLockAttemptRef.current = { key: lockAttemptKey, ts: Date.now() };
-                      const beforeLockSig = computeRoiSignature(
-                        frameEl,
-                        frameW,
-                        frameH,
-                        lockRoi,
-                        canvases.sigCanvas
-                      );
+                      (window as unknown as { __azurLastLockActionTs?: number }).__azurLastLockActionTs =
+                        Date.now();
                       // 遊戲在背景時明確切換 postmsg_cursor，絕不讓 seize 模式誤點使用者前景視窗！
                       await window.overlayAPI.inputSetMode?.({
                         mode: isBgNow ? 'postmsg_cursor' : 'seize',
@@ -691,51 +690,37 @@ export function useAutoGameWatcher({
                         focus: !isBgNow,
                       });
 
-                      // 防雙擊開關安全協議：點一次後輪詢最多 1.15 秒，若鎖頭外觀已變化絕對不補點第二下（避免鎖完又點解鎖）！
+                      // 絕對單擊安全協議：鎖頭是 Toggle 按鈕，嚴格只點「唯一 1 下」，絕不補點第二下（徹底杜絕鎖完又點解鎖）！
                       let verifiedLocked = false;
-                      let maxVisualDiff = 0;
-                      for (let attempt = 0; attempt < 2; attempt++) {
-                        await window.overlayAPI.inputClickPct({
-                          rx: lockRx,
-                          ry: lockRy,
-                          space: grabbed.frame.space,
+                      await window.overlayAPI.inputClickPct({
+                        rx: lockRx,
+                        ry: lockRy,
+                        space: grabbed.frame.space,
+                      });
+                      for (let poll = 0; poll < 3; poll++) {
+                        await new Promise((r) => setTimeout(r, 350));
+                        const chk = await grabGameFrameSmart({
+                          gameTitle: 'AzurPromilia',
+                          preferBgWindow: cfg.bgWindowCapture,
+                          fallbackVideo: videoRef.current,
+                          maxWidth: 1920,
                         });
-                        for (let poll = 0; poll < 4; poll++) {
-                          await new Promise((r) => setTimeout(r, 290));
-                          const chk = await grabGameFrameSmart({
-                            gameTitle: 'AzurPromilia',
-                            preferBgWindow: cfg.bgWindowCapture,
-                            fallbackVideo: videoRef.current,
-                            maxWidth: 1280,
-                          });
-                          if (!chk.frame) continue;
-                          if (
-                            detectCabinLockGold(
-                              chk.frame.el,
-                              chk.frame.w,
-                              chk.frame.h,
-                              lockRoi,
-                              canvases.pillCanvas
-                            )
-                          ) {
-                            verifiedLocked = true;
-                            break;
-                          }
-                          const curLockSig = computeRoiSignature(
+                        if (!chk.frame) continue;
+                        if (
+                          detectCabinLockGold(
                             chk.frame.el,
                             chk.frame.w,
                             chk.frame.h,
                             lockRoi,
-                            canvases.sigCanvas
-                          );
-                          const diff = diffSignatures(beforeLockSig, curLockSig);
-                          if (diff > maxVisualDiff) maxVisualDiff = diff;
+                            canvases.pillCanvas
+                          )
+                        ) {
+                          verifiedLocked = true;
+                          break;
                         }
-                        // 已驗證上鎖，或按鈕像素已明顯變化（代表第一下已被遊戲收到）→ 絕不再點第二下！
-                        if (verifiedLocked || maxVisualDiff >= 5.0) break;
                       }
 
-                      if (verifiedLocked || maxVisualDiff >= 5.0) {
+                      if (verifiedLocked) {
                         finalRes = { ...res, isLocked: true };
                         const lockMsg = `🔒 已自動鎖定極品：第${boxNo}箱「${res.speciesName}」【${badgeStr}】`;
                         setState((prev) => ({ ...prev, alertBanner: '' }));

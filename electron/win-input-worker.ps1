@@ -371,60 +371,58 @@ public static class Win32Input {
   }
 
   public static void DragSeize(int x1, int y1, int x2, int y2, int steps) {
-    if (steps < 10) steps = 10;
+    if (steps < 20) steps = 20;
     SetCursorPos(x1, y1);
     SendMouseAbs(x1, y1, MOUSEEVENTF_MOVE);
-    System.Threading.Thread.Sleep(55);
+    System.Threading.Thread.Sleep(60);
     SendMouseAbs(x1, y1, MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTDOWN);
-    int prevX = x1;
-    int prevY = y1;
     try {
-      System.Threading.Thread.Sleep(85);
+      System.Threading.Thread.Sleep(90);
       for (int i = 1; i <= steps; i++) {
         double t = (double)i / steps;
-        double e = 1.0 - (1.0 - t) * (1.0 - t);
+        // Smooth cubic ease-out using ONLY absolute positioning (never mix SendMouseRel + SendMouseAbs, which causes backward snap jitter!)
+        double e = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
         int cx = (int)Math.Round(x1 + (x2 - x1) * e);
         int cy = (int)Math.Round(y1 + (y2 - y1) * e);
-        int dx = cx - prevX;
-        int dy = cy - prevY;
-        if (dx != 0 || dy != 0) SendMouseRel(dx, dy, MOUSEEVENTF_MOVE);
+        SetCursorPos(cx, cy);
         SendMouseAbs(cx, cy, MOUSEEVENTF_MOVE);
-        prevX = cx; prevY = cy;
-        System.Threading.Thread.Sleep(16);
+        System.Threading.Thread.Sleep(18);
       }
-      // Hold stationary at endpoint before release so Unity ScrollRect drag velocity decays to zero (prevents snap-back)
-      System.Threading.Thread.Sleep(75);
+      // Hold completely stationary at endpoint with zero-delta heartbeats so Unity ScrollRect drag velocity decays to zero (prevents snap-back)
+      SetCursorPos(x2, y2);
       SendMouseAbs(x2, y2, MOUSEEVENTF_MOVE);
-      System.Threading.Thread.Sleep(85);
+      System.Threading.Thread.Sleep(110);
+      SendMouseAbs(x2, y2, MOUSEEVENTF_MOVE);
+      System.Threading.Thread.Sleep(130);
     } finally {
       // Always release the button, otherwise it stays pressed system-wide
       SendMouseAbs(x2, y2, MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTUP);
     }
-    System.Threading.Thread.Sleep(140);
+    System.Threading.Thread.Sleep(180);
   }
 
   public static void DragMsg(IntPtr topHwnd, IntPtr hWnd, int cx1, int cy1, int cx2, int cy2, int sx1, int sy1, int sx2, int sy2, int steps, bool useSend, bool moveCursor) {
-    if (steps < 10) steps = 10;
+    if (steps < 20) steps = 20;
     POINT saved;
     GetCursorPos(out saved);
     bool buttonDown = false;
     try {
       if (moveCursor) {
         SetCursorPos(sx1, sy1);
-        System.Threading.Thread.Sleep(50);
+        System.Threading.Thread.Sleep(60);
       }
       IntPtr top = topHwnd != IntPtr.Zero ? topHwnd : hWnd;
       SendFakeActivate(top, hWnd, useSend);
       DispatchMsg(hWnd, WM_MOUSEACTIVATE, top, (IntPtr)((int)(WM_LBUTTONDOWN << 16) | 1), useSend);
       DispatchMsg(hWnd, WM_SETCURSOR, hWnd, (IntPtr)((int)(WM_MOUSEMOVE << 16) | 1), useSend);
       DispatchMsg(hWnd, WM_MOUSEMOVE, IntPtr.Zero, MakeLParam(cx1, cy1), useSend);
-      System.Threading.Thread.Sleep(50);
+      System.Threading.Thread.Sleep(55);
       DispatchMsg(hWnd, WM_LBUTTONDOWN, (IntPtr)1, MakeLParam(cx1, cy1), useSend);
       buttonDown = true;
-      System.Threading.Thread.Sleep(85);
+      System.Threading.Thread.Sleep(95);
       for (int i = 1; i <= steps; i++) {
         double t = (double)i / steps;
-        double e = 1.0 - (1.0 - t) * (1.0 - t);
+        double e = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
         int cx = (int)Math.Round(cx1 + (cx2 - cx1) * e);
         int cy = (int)Math.Round(cy1 + (cy2 - cy1) * e);
         if (moveCursor) {
@@ -439,25 +437,24 @@ public static class Win32Input {
       if (moveCursor) {
         SetCursorPos(sx2, sy2);
       }
-      System.Threading.Thread.Sleep(80);
+      System.Threading.Thread.Sleep(100);
       DispatchMsg(hWnd, WM_MOUSEMOVE, (IntPtr)1, MakeLParam(cx2, cy2), useSend);
-      System.Threading.Thread.Sleep(90);
-      // Release left button synchronously (via SendMessageTimeout when useSend or paired post+move) and
-      // keep the physical cursor parked at (sx2, sy2) long enough for background Unity (15-30fps) to finish OnEndDrag
-      // BEFORE restoring the cursor to saved.X/Y (otherwise Unity reads saved.X while still dragging and snaps back!)
-      DispatchMsg(hWnd, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(cx2, cy2), true);
+      System.Threading.Thread.Sleep(120);
+      // MUST use the SAME dispatch channel (useSend) as WM_LBUTTONDOWN/WM_MOUSEMOVE so WM_LBUTTONUP never jumps ahead of queued WM_MOUSEMOVE!
+      DispatchMsg(hWnd, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(cx2, cy2), useSend);
       buttonDown = false;
-      System.Threading.Thread.Sleep(45);
+      System.Threading.Thread.Sleep(60);
       DispatchMsg(hWnd, WM_MOUSEMOVE, IntPtr.Zero, MakeLParam(cx2, cy2), useSend);
       if (moveCursor) {
-        System.Threading.Thread.Sleep(260);
+        // Keep physical cursor parked at (sx2, sy2) long enough for background Unity (15-30fps) to finish OnEndDrag before restoring cursor
+        System.Threading.Thread.Sleep(320);
       } else {
-        System.Threading.Thread.Sleep(110);
+        System.Threading.Thread.Sleep(140);
       }
     } finally {
       if (buttonDown) {
-        DispatchMsg(hWnd, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(cx2, cy2), false);
-        System.Threading.Thread.Sleep(120);
+        DispatchMsg(hWnd, WM_LBUTTONUP, IntPtr.Zero, MakeLParam(cx2, cy2), useSend);
+        System.Threading.Thread.Sleep(140);
       }
       if (moveCursor) {
         SetCursorPos(saved.X, saved.Y);
@@ -790,7 +787,7 @@ public static class Win32Input {
     if (outW != cw || outH != ch) {
       scaledBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
       using (var sg = Graphics.FromImage(scaledBmp)) {
-        sg.InterpolationMode = InterpolationMode.Bilinear;
+        sg.InterpolationMode = InterpolationMode.HighQualityBicubic;
         sg.DrawImage(srcBmp, 0, 0, outW, outH);
       }
       targetBmp = scaledBmp;
@@ -815,7 +812,7 @@ public static class Win32Input {
         }
         if (jpgCodec != null) {
           using (var ep = new EncoderParameters(1))
-          using (var param = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 84L)) {
+          using (var param = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 95L)) {
             ep.Param[0] = param;
             targetBmp.Save(ms, jpgCodec, ep);
           }
@@ -1188,7 +1185,7 @@ while ($true) {
     } elseif ($act -eq "captureBg") {
       $sw = [System.Diagnostics.Stopwatch]::StartNew()
       $title = if ($req.title) { [string]$req.title } else { "AzurPromilia" }
-      $maxW = if ($req.maxWidth) { [int]$req.maxWidth } else { 1280 }
+      $maxW = if ($req.maxWidth) { [int]$req.maxWidth } else { 1920 }
       $targetHwnd = $boundTopHwnd
       if ($targetHwnd -eq [IntPtr]::Zero -or -not [Win32Input]::IsWindow($targetHwnd)) {
         $targetHwnd = [Win32Input]::FindWindowByTitleSubstr($title)

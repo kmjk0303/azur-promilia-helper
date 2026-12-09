@@ -284,31 +284,47 @@ export function resolveCatalogEntry(
 
   const clean = (name || '').replace(/\s+/g, '').trim();
   if (
-    clean.length >= 3 &&
-    clean.length <= 8 &&
+    clean.length >= 2 &&
+    clean.length <= 10 &&
     !/^(?:未獲取奇波|未解鎖奇波|未收錄奇波|未知奇波)/.test(clean)
   ) {
-    let best: KiboCatalogEntry | null = null;
-    let matches = 0;
-    for (const entry of KIBO_DEX_CATALOG) {
-      for (const target of entry.nameHans ? [entry.name, entry.nameHans] : [entry.name]) {
-        if (target.length !== clean.length) continue;
-        let diff = 0;
-        for (let i = 0; i < target.length; i++) {
-          if (target[i] !== clean[i]) diff++;
-          if (diff > 1) break;
-        }
-        if (diff === 1) {
-          if (best !== entry) {
-            best = entry;
-            matches++;
+    // 3a. 長度 >= 3：允許唯一 1 字偏旁誤讀自動修復（例：小芽孤 -> 小芽狐 / 波河理 -> 波河狸）
+    if (clean.length >= 3) {
+      let best: KiboCatalogEntry | null = null;
+      let matches = 0;
+      for (const entry of KIBO_DEX_CATALOG) {
+        for (const target of entry.nameHans ? [entry.name, entry.nameHans] : [entry.name]) {
+          if (target.length !== clean.length) continue;
+          let diff = 0;
+          for (let i = 0; i < target.length; i++) {
+            if (target[i] !== clean[i]) diff++;
+            if (diff > 1) break;
           }
-          break;
+          if (diff === 1) {
+            if (best !== entry) {
+              best = entry;
+              matches++;
+            }
+            break;
+          }
         }
+        if (matches > 1) break;
       }
-      if (matches > 1) return null;
+      if (matches === 1 && best) return best;
     }
-    if (matches === 1 && best) return best;
+
+    // 3b. 唯一連續子字串修復（處理開頭或結尾漏 1 字，如「心布里尼」->「絨心布里尼」、「波河」->「波河狸」）
+    const subHits = new Set<KiboCatalogEntry>();
+    for (const entry of KIBO_DEX_CATALOG) {
+      const targets = entry.nameHans ? [entry.name, entry.nameHans] : [entry.name];
+      if (targets.some((t) => t.length >= clean.length && t.length <= clean.length + 2 && t.includes(clean))) {
+        subHits.add(entry);
+      }
+      if (subHits.size > 1) break;
+    }
+    if (subHits.size === 1) {
+      return Array.from(subHits)[0];
+    }
   }
 
   return null;

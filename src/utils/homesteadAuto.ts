@@ -49,7 +49,7 @@ export async function grabGameFrameSmart(opts: {
   const title = opts.gameTitle || 'AzurPromilia';
 
   if (opts.preferBgWindow !== false && api?.captureBgWindow) {
-    const bg = await api.captureBgWindow({ title, maxWidth: opts.maxWidth || 1280 });
+    const bg = await api.captureBgWindow({ title, maxWidth: opts.maxWidth || 1920 });
     if (bg.ok && bg.dataUrl && !bg.isBlack) {
       try {
         const img = await loadDataUrlAsImage(bg.dataUrl);
